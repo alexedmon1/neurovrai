@@ -7,7 +7,7 @@ Found while adding the minimum detectable effect (MDE) to the tabular tests
 is refused with the reason; `docs/GLM_USAGE.md` still documents the missing
 `glm_wrapper`), 2 fixed (scipy's `false_discovery_control` in place of statsmodels;
 the edgewise FDR matrix also added a matrix of ones to every corrected p, so no
-edge could be significant: fixed with it), 3 fixed. 4 and 5 open.
+edge could be significant: fixed with it), 3 fixed. 4 open. 5 closed: the WMH comparison is one study's, and moved to that study (user, 2026-12-03), where the groups follow its coding (1 = Controlled, 2 = Uncontrolled) and the test's p is the Mann-Whitney's.
 
 ## Defects
 
