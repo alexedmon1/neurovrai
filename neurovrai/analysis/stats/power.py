@@ -40,8 +40,13 @@ from scipy import stats
 MDE_POWER = 0.80
 MDE_ALPHA = 0.05
 
-VOXELWISE_NOTE = "not computed: voxelwise map"
-NBS_NOTE = "not computed: network-based statistic component"
+#: Every reason an MDE is not given starts with this (Lumière's checker reads the same prefix).
+NOT_COMPUTED = "not computed: "
+VOXELWISE_NOTE = NOT_COMPUTED + "voxelwise map"
+NBS_NOTE = NOT_COMPUTED + "network-based statistic component"
+#: The randomise read-out (readout.py): its maps, and its clusters, whose voxels the test chose.
+RANDOMISE_MAP_NOTE = NOT_COMPUTED + "voxelwise map, corrected by randomise"
+CLUSTER_NOTE = NOT_COMPUTED + "cluster selected by the test"
 
 # With no SD to judge by, only a reference mean this close to zero is refused a percentage.
 _NEAR_ZERO = 1e-12
