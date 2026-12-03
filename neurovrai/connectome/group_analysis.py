@@ -659,14 +659,16 @@ def compute_group_difference(
     upper_triangle_indices = np.triu_indices(n_rois, k=1)
     p_values_flat = p_matrix[upper_triangle_indices]
 
-    # Benjamini-Hochberg procedure
-    from statsmodels.stats.multitest import multipletests
-    reject, p_values_corrected, _, _ = multipletests(p_values_flat, alpha=alpha, method='fdr_bh')
+    # Benjamini-Hochberg adjusted p values (scipy's; statsmodels' multipletests 'fdr_bh' gives
+    # the same, but statsmodels was never a dependency)
+    p_values_corrected = stats.false_discovery_control(p_values_flat, method='bh')
 
     # Reconstruct corrected p-value matrix
+    # Symmetric, 1 on the diagonal. (Until 2026-12-03 this added the transpose of a matrix of
+    # ones, so every edge's corrected p was q + 1 and no edge could be significant.)
     p_matrix_fdr = np.ones((n_rois, n_rois))
     p_matrix_fdr[upper_triangle_indices] = p_values_corrected
-    p_matrix_fdr = p_matrix_fdr + p_matrix_fdr.T  # Make symmetric
+    p_matrix_fdr.T[upper_triangle_indices] = p_values_corrected
 
     # Significant edges
     significant_edges = p_matrix_fdr < alpha
@@ -816,7 +818,8 @@ def compute_network_based_statistic(
     threshold: float = 3.0,
     n_permutations: int = 5000,
     alpha: float = 0.05,
-    output_dir: Optional[Path] = None
+    output_dir: Optional[Path] = None,
+    seed: Optional[int] = None,
 ) -> Dict:
     """
     Compute Network-Based Statistic (NBS)
@@ -831,6 +834,11 @@ def compute_network_based_statistic(
         n_permutations: Number of permutations
         alpha: Significance level
         output_dir: Optional output directory
+        seed: seed for the label permutations (None: unseeded, not repeatable)
+
+    Edges enter a component where |t| > threshold, so one component may hold edges of
+    both signs (both directions are tested together). A component's p is
+    (1 + permutations whose largest component is at least as large) / (1 + permutations).
 
     Returns:
         Dictionary containing:
@@ -920,13 +928,14 @@ def compute_network_based_statistic(
     n_total = n_subjects1 + n_subjects2
 
     null_max_sizes = []
+    rng = np.random.default_rng(seed)
 
     for perm in range(n_permutations):
         if (perm + 1) % 1000 == 0:
             logger.info(f"  Permutation {perm + 1}/{n_permutations}")
 
         # Permute group labels
-        perm_indices = np.random.permutation(n_total)
+        perm_indices = rng.permutation(n_total)
         perm_group1 = all_matrices[perm_indices[:n_subjects1]]
         perm_group2 = all_matrices[perm_indices[n_subjects1:]]
 
@@ -950,7 +959,9 @@ def compute_network_based_statistic(
 
     component_pvalues = []
     for size in observed_sizes:
-        p_value = np.sum(null_max_sizes >= size) / n_permutations
+        # the observed labelling counts as one permutation, so p is never 0 (until
+        # 2026-12-03 it was count / n_permutations)
+        p_value = (1 + np.sum(null_max_sizes >= size)) / (1 + n_permutations)
         component_pvalues.append(p_value)
 
     # Report results
@@ -973,6 +984,7 @@ def compute_network_based_statistic(
         'alpha': alpha,
         'n_significant': n_significant,
         'mde_note': NBS_NOTE,
+        'seed': seed,
     }
 
     # Save outputs if directory provided
@@ -996,6 +1008,9 @@ def compute_network_based_statistic(
             'alpha': float(alpha),
             'n_significant': int(n_significant),
             'mde_note': NBS_NOTE,
+            'seed': seed,
+            'p_value': '(1 + permutations whose largest component is at least as large) / (1 + permutations)',
+            'edges': '|t| > threshold: a component may hold edges of both signs',
         }
 
         with open(output_dir / "nbs_components.json", 'w') as f:

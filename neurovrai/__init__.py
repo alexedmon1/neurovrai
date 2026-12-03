@@ -27,7 +27,11 @@ Usage
 >>> config = load_config('config.yaml')
 """
 
-__version__ = "2.0.0-alpha"
+try:  # the installed package's version (pyproject.toml), not a second copy of it
+    from importlib.metadata import version as _version
+    __version__ = _version("neurovrai")
+except Exception:  # pragma: no cover - running from a tree that is not installed
+    __version__ = "unknown"
 __author__ = "Alexandre Edmond"
 __all__ = ['preprocess', 'analysis', 'connectome', 'config', 'utils']
 
