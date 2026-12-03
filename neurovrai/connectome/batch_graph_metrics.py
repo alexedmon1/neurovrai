@@ -276,7 +276,8 @@ def process_subject_atlas(
 def compute_group_averages(
     output_dir: Path,
     atlas: str,
-    logger: logging.Logger
+    logger: logging.Logger,
+    threshold: Optional[float] = None,
 ) -> None:
     """Compute group-averaged metrics across subjects"""
     logger.info(f"\n{'='*80}")
@@ -352,6 +353,17 @@ def compute_group_averages(
         with open(group_global_json, 'w') as f:
             json.dump(group_global, f, indent=2)
         logger.info(f"  ✓ Saved group global metrics: {group_global_json.name}")
+
+        # the summaries as an analysis folder for the results specification (descriptives);
+        # logged, not raised
+        try:
+            from neurovrai.connectome.results import write_graph_descriptives
+            report = write_graph_descriptives(atlas_dir, atlas=atlas, name=atlas,
+                                              n_subjects=len(all_global_metrics), threshold=threshold)
+            if report is not None:
+                logger.info(f"  analysis folder: {'conforms' if report.ok else 'does not conform'}")
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"  No analysis folder: {e}", exc_info=True)
 
 
 def main():
@@ -479,7 +491,7 @@ def main():
                 failed += 1
 
         # Compute group averages for this atlas
-        compute_group_averages(output_dir, atlas_name, logger)
+        compute_group_averages(output_dir, atlas_name, logger, threshold=args.threshold)
 
     # Save batch summary
     summary_file = output_dir / 'batch_processing_summary.json'

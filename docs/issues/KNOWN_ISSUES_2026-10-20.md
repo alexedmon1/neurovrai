@@ -1,7 +1,13 @@
 # Known issues found 2026-10-20
 
 Found while adding the minimum detectable effect (MDE) to the tabular tests
-(`feat/power-mde`). None is fixed yet; each is to be fixed later.
+(`feat/power-mde`).
+
+**Status 2026-12-03:** 1 fixed (TBSS statistics run randomise only; `method='glm'`
+is refused with the reason; `docs/GLM_USAGE.md` still documents the missing
+`glm_wrapper`), 2 fixed (scipy's `false_discovery_control` in place of statsmodels;
+the edgewise FDR matrix also added a matrix of ones to every corrected p, so no
+edge could be significant: fixed with it), 3 fixed. 4 and 5 open.
 
 ## Defects
 
