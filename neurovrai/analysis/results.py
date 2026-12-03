@@ -332,6 +332,27 @@ def read_randomise_log(run_dir: Path) -> dict[str, Any]:
     return opts
 
 
+def write_cohend_maps(run_dir: Path, prefix: str, design_mat: Path, design_con: Path) -> list[Path]:
+    """Each contrast's voxelwise Cohen's d beside its t map, as ``<prefix>_cohend<N>``, where
+    neurofaune's ``write_readout_results`` lists it as the test's effect map (for Lumière's standard
+    effect figure): d = t * sqrt(c'(X'X)^-1 c) from the design, as ``stats/effect_size.py`` and
+    neurofaune compute it. Not meaningful on a variance-smoothed pseudo-t."""
+    from neurofaune.analysis.stats.effect_size import (
+        compute_cohens_d_map,
+        compute_contrast_variance_factors,
+        read_fsl_vest,
+    )
+    from neurofaune.analysis.stats.readout import _map
+
+    factors = compute_contrast_variance_factors(read_fsl_vest(design_mat), read_fsl_vest(design_con))
+    out = []
+    for c, factor in enumerate(factors, start=1):
+        t = _map(Path(run_dir), prefix, "tstat", c)
+        if t is not None:
+            out.append(compute_cohens_d_map(t, float(factor), t.with_name(t.name.replace("_tstat", "_cohend"))))
+    return out
+
+
 def write_randomise_analysis(
     output_dir: Path,
     runs: Mapping[str, RandomiseRun],
@@ -385,7 +406,12 @@ def write_randomise_analysis(
         inference += f" with {first['variance_smoothing_mm']:g} mm variance smoothing (pseudo-t)"
         caveats.append(f"randomise smoothed the variance (-v {first['variance_smoothing_mm']:g}, sigma "
                        "in mm), so the voxel statistics are pseudo-t; the whole-mask effect sizes and "
-                       "CIs in tests.csv are from an unsmoothed fit of each subject's mask mean.")
+                       "CIs in tests.csv are from an unsmoothed fit of each subject's mask mean, and no "
+                       "voxelwise effect maps are listed.")
+    else:
+        for r in runs.values():
+            write_cohend_maps(r.run_dir, r.prefix, Path(design_dir) / "design.mat",
+                              Path(design_dir) / "design.con")
     no_uncorr = [m for m in logs if not logs[m]["uncorrected_p"]]
     if no_uncorr:
         caveats.append(f"{', '.join(no_uncorr)} were run without --uncorrp: no uncorrected p maps, so "

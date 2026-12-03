@@ -154,6 +154,18 @@ def test_a_two_measure_analysis_folder_conforms(tmp_path):
     assert any("FA were run without --uncorrp" in c for c in a["caveats"])
     assert a["design"]["groups"] == {"Controlled": 6, "Uncontrolled": 6}
     assert {m["axes"] for m in a["maps"]} == {"LAS"}
+    # what Lumière's standard brain figures need (results specification 0.5)
+    assert a["spec_version"] == "0.5.0"
+    assert all(m["stat"]["name"] == "t" and m["stat"]["df"] == 8 for m in a["maps"] if m["kind"] == "stat")
+    assert [(c["id"], c.get("opposite")) for c in a["contrasts"]] == [
+        ("mriglu_positive", "mriglu_negative"), ("mriglu_negative", "mriglu_positive"), ("age_positive", None)]
+    effects = [m for m in a["maps"] if m["kind"] == "effect"]
+    assert len(effects) == 6 and {m["effect"]["measure"] for m in effects} == {"d"}
+    d = nib.load(str(out / "MD" / "randomise_ageyr" / "randomise_cohend1.nii.gz")).get_fdata()
+    t = nib.load(str(out / "MD" / "randomise_ageyr" / "randomise_tstat1.nii.gz")).get_fdata()
+    XtX = np.linalg.inv(X.T @ X)
+    assert np.allclose(d, t * np.sqrt(C[0] @ XtX @ C[0]), atol=1e-5)
+    assert not check(out)[0].warnings, check(out)[0].warnings
     prov = json.loads((out / "provenance.json").read_text())
     assert [g["Name"] for g in prov["generated_by"]][:2] == ["neurovrai", "neurofaune"]
     tests = pd.read_csv(out / "tests.csv")

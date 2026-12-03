@@ -13,7 +13,7 @@ dependencies = [
     "neuroaider @ git+https://github.com/alexedmon1/neuroaider.git",  # Design matrix helper
     # Design records, the randomise read-out and the results specification (Lumière, through
     # the results extra): decided 2026-10-06, docs/RESULTS_PRODUCERS.md §4.3 in Lumière.
-    "neurofaune[results] @ git+https://github.com/alexedmon1/neurofaune@87a9ae2f014b1d6028473c0db714167e4dce3993",
+    "neurofaune[results] @ git+https://github.com/alexedmon1/neurofaune@4584beb5355ab2981cc8769c61a7dad67ebaad59",
     "nibabel>=5.3.2",
     "nilearn>=0.10.0,<0.11",  # For TEDANA compatibility
     "nipype>=1.10.0",
