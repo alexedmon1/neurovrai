@@ -4,18 +4,13 @@ The reference values are shared with neurofaune and source-analytics, so the
 three tools agree on one number for one design.
 """
 
-import importlib.util
 import json
-from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import pytest
 from scipy import stats
 
 from neurovrai.analysis.stats.power import (
-    MDE_ALPHA,
-    MDE_POWER,
     NBS_NOTE,
     independent_se_df,
     mde_fields,
@@ -27,7 +22,6 @@ from neurovrai.analysis.stats.power import (
 
 pytestmark = pytest.mark.unit
 
-REPO = Path(__file__).resolve().parents[2]
 
 
 @pytest.mark.parametrize(
@@ -114,61 +108,6 @@ def test_mde_is_never_blank_without_a_note(se, df):
 def test_a_single_subject_group_gets_a_note_not_a_number():
     se, df = independent_se_df(np.array([1.0]), np.array([2.0, 3.0, 4.0]))
     assert mde_fields(se, df)["mde_note"].startswith("not computed: ")
-
-
-# --------------------------------------------------------------------------
-# WMH group comparison CSV
-# --------------------------------------------------------------------------
-
-
-def _load_wmh_script():
-    spec = importlib.util.spec_from_file_location(
-        "wmh_group_comparison", REPO / "scripts" / "wmh_group_comparison.py"
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def test_wmh_comparison_writes_the_mde_columns(tmp_path):
-    wmh = _load_wmh_script()
-    rng = np.random.default_rng(2)
-    n = 20
-    wmh_df = pd.DataFrame(
-        {
-            "subject_id": range(n),
-            "subject": [f"STUDY-{i}" for i in range(n)],
-            "n_lesions": rng.integers(0, 10, n),
-            "total_volume_mm3": rng.normal(500, 100, n),
-            "mean_lesion_volume": rng.normal(50, 10, n),
-            "max_lesion_volume": np.zeros(n),  # no variance: must be noted, not numbered
-        }
-    )
-    glu_df = pd.DataFrame({"Subject": range(n), "mriglu": [1] * 8 + [2] * 12})
-
-    results, _ = wmh.compare_groups(wmh_df, glu_df, tmp_path)
-    written = pd.read_csv(tmp_path / "wmh_group_comparison.csv", keep_default_na=False)
-
-    for column in ("mean_difference", "t_stat", "se", "df", "mde", "mde_percent",
-                   "mde_power", "mde_alpha", "mde_note"):
-        assert column in written.columns
-
-    row = results.set_index("metric").loc["total_volume_mm3"]
-    poor = wmh_df["total_volume_mm3"][:8]
-    good = wmh_df["total_volume_mm3"][8:]
-    t = stats.ttest_ind(poor, good)
-    assert row["df"] == 18
-    assert row["t_stat"] == pytest.approx(t.statistic)
-    assert row["mean_difference"] / row["se"] == pytest.approx(t.statistic)
-    assert row["mde"] == pytest.approx(minimum_detectable_effect(row["se"], 18))
-    assert row["mde_percent"] == pytest.approx(100 * row["mde"] / abs(good.mean()))
-    assert row["mde_note"] == ""
-
-    flat = written.set_index("metric").loc["max_lesion_volume"]
-    assert flat["mde"] == ""
-    assert flat["mde_note"].startswith("not computed: ")
-    assert set(written["mde_power"]) == {MDE_POWER}
-    assert set(written["mde_alpha"]) == {MDE_ALPHA}
 
 
 # --------------------------------------------------------------------------

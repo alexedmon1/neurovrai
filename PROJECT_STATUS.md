@@ -31,7 +31,7 @@ have detected, so a null reads against a number rather than only a p-value.
    and paired t-tests; `mde_fields()` returns the shared columns `se`, `df`, `mde`,
    `mde_percent`, `mde_power`, `mde_alpha`, `mde_note` (same names as neurofaune and
    source-analytics).
-2. **`scripts/wmh_group_comparison.py`**: `wmh_group_comparison.csv` gains
+2. **`scripts/wmh_group_comparison.py`** (moved to its study on 2026-12-03): `wmh_group_comparison.csv` gains
    `mean_difference`, `t_stat` and the MDE columns for the t-test it reports;
    `mde_percent` is relative to the good-control mean.
 3. **`connectome/group_analysis.py`**: `compute_group_difference` writes
