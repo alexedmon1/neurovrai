@@ -280,13 +280,18 @@ nbs_results = compute_network_based_statistic(
     group2_matrices,
     threshold=3.0,     # t-statistic threshold
     n_permutations=5000,
-    alpha=0.05
+    alpha=0.05,
+    seed=1,            # repeatable permutations (default: unseeded)
 )
 
 print(f"Significant components: {nbs_results['n_significant']}")
-for size, pval in zip(nbs_results['component_sizes'], nbs_results['component_pvals']):
+for size, pval in zip(nbs_results['component_sizes'], nbs_results['component_pvalues']):
     print(f"  {size} edges, p={pval:.4f}")
 ```
+
+Edges enter a component where |t| > threshold, so one component may hold edges of
+both signs. A component's p is (1 + permutations whose largest component is at least
+as large) / (1 + permutations), never 0.
 
 ### Group Statistics
 
@@ -297,22 +302,28 @@ from neurovrai.connectome import (
     compute_group_difference
 )
 
-# Load matrices for all subjects
-matrices, subjects = load_connectivity_matrices(
-    connectivity_dir=Path('connectivity'),
-    atlas='schaefer_200'
-)
+# Load matrices (one fc_matrix.npy per subject)
+files = sorted(Path('connectome/functional').glob('*/schaefer200/fc_matrix.npy'))
+matrices, subjects = load_connectivity_matrices(files, [f.parent.parent.name for f in files])
 
 # Group average
-group_mean = average_connectivity_matrices(matrices)
+average = average_connectivity_matrices(matrices, subjects)
 
-# Group difference
-t_matrix, p_matrix = compute_group_difference(
-    group1_matrices=patients,
-    group2_matrices=controls,
-    method='ttest'
-)
+# Group difference: a dict with t_matrix, p_matrix, p_matrix_fdr (BH over the edges),
+# significant_edges, se_matrix, mde_matrix, ...
+diff = compute_group_difference(patients, controls, group1_name='patients',
+                                group2_name='controls')
 ```
+
+### Analysis folders for Lumière
+
+`batch_group_statistics` (group_comparison, nbs) and `batch_graph_metrics` end by
+writing their results as analysis folders to the results specification
+(`neurovrai.connectome.results`): `edges.csv` (one row per edge: t, both p values, group
+means, d with its CI, the MDE), `components.csv` and `component_edges.csv` (the NBS), and
+the graph metrics as descriptives. The edges are named from each subject's
+`fc_roi_names.txt`. The tables are always written; their column dictionaries,
+`analysis.json` and `provenance.json` need `neurovrai[results]`.
 
 ### Statistical Power (Minimum Detectable Effect)
 

@@ -526,7 +526,10 @@ def run_vbm_analysis(
     n_permutations: int = 5000,
     tfce: bool = True,
     cluster_threshold: float = 0.95,
-    z_threshold: float = 2.3
+    z_threshold: float = 2.3,
+    analysis_name: Optional[str] = None,
+    title: Optional[str] = None,
+    description: Optional[str] = None,
 ) -> Dict:
     """
     Run group-level VBM statistical analysis using pre-generated design matrices
@@ -539,7 +542,10 @@ def run_vbm_analysis(
         n_permutations: Number of permutations for randomise
         tfce: Use Threshold-Free Cluster Enhancement (randomise only)
         cluster_threshold: Cluster significance threshold (default: 0.95 = p<0.05 for randomise)
-        z_threshold: Z-score threshold for GLM (default: 2.3 ≈ p<0.01)
+        z_threshold: recorded only: the GLM maps are thresholded by FDR and Bonferroni at alpha 0.05
+        analysis_name: the analysis's name in its id, anat/vbm/<name> (default: the tissue)
+        title, description: the analysis folder's (randomise; written when the design has its
+            record, design.json)
 
     Returns:
         Dictionary with analysis results
@@ -596,19 +602,13 @@ def run_vbm_analysis(
     if source_design_summary.exists():
         with open(source_design_summary, 'r') as f:
             design_summary = json.load(f)
-        logger.info(f"✓ Design summary loaded:")
-        logger.info(f"    Subjects: {design_summary['n_subjects']}")
-        logger.info(f"    Predictors: {design_summary['n_predictors']}")
-        logger.info(f"    Columns: {design_summary['columns']}")
-        logger.info(f"    Contrasts ({design_summary['n_contrasts']}): {design_summary['contrasts']}")
-        contrast_names = design_summary['contrasts']
+        logger.info("✓ Design summary loaded:")
+        for key in ('n_subjects', 'n_predictors', 'columns', 'contrasts'):
+            if key in design_summary:
+                logger.info(f"    {key}: {design_summary[key]}")
     else:
+        design_summary = {}
         logger.warning(f"Design summary not found: {source_design_summary}")
-        # Parse from design.con if summary not available
-        with open(source_design_con, 'r') as f:
-            con_lines = f.readlines()
-            n_contrasts = int([l for l in con_lines if '/NumContrasts' in l][0].split()[1])
-        contrast_names = [f"contrast_{i+1}" for i in range(n_contrasts)]
 
     # Load VBM metadata
     info_file = vbm_dir / 'vbm_info.json'
@@ -658,6 +658,20 @@ def run_vbm_analysis(
     shutil.copy(source_design_con, design_con_file)
     if source_design_summary.exists():
         shutil.copy(source_design_summary, design_summary_file)
+    if (design_dir / 'design.json').exists():   # the design's record
+        shutil.copy(design_dir / 'design.json', stats_dir / 'design.json')
+
+    # The design as matrices, with its column and contrast names (design.json, then
+    # design_summary.json, then design.con). Until 2026-12-03 design_mat, column_names,
+    # contrasts and formula were used below without being defined, so the run failed after
+    # randomise.
+    from neurovrai.analysis.stats.design_record import read_vest
+    from neurovrai.analysis.stats.readout import design_names
+    design_mat, _ = read_vest(design_mat_file)
+    contrast_matrix, _ = read_vest(design_con_file)
+    column_names, contrast_names = design_names(design_dir, design_mat.shape[1], contrast_matrix.shape[0])
+    contrasts = dict(zip(contrast_names, contrast_matrix))
+    formula = design_summary.get('formula')
 
     logger.info(f"✓ Copied design files to stats directory:")
     logger.info(f"    - {design_mat_file}")
@@ -781,6 +795,35 @@ def run_vbm_analysis(
             except Exception as e:
                 logger.error(f"  ✗ Failed to create report: {e}", exc_info=True)
 
+    # The analysis folder for the results specification (randomise): tables always; with
+    # neurovrai[results], also column dictionaries, analysis.json and provenance.json
+    results_report = None
+    if randomise_result:
+        import os
+        from neurovrai.analysis import results as R
+        from neurovrai.analysis.stats.readout_results import analysis_id
+        tissue = vbm_info['tissue_type']
+        fsldir = Path(os.environ.get("FSLDIR", "/usr/local/fsl"))
+        # the template the tissue maps were normalised to (prepare_vbm_data's reference)
+        reference = Path(vbm_info.get('reference') or '')
+        background = (reference if reference.is_file()
+                      else fsldir / "data" / "standard" / "MNI152_T1_2mm.nii.gz")
+
+        def regions():
+            """Harvard-Oxford names, when the maps are on its 2 mm MNI grid; else none."""
+            atlas = R.harvard_oxford(2.0)
+            if atlas.parcellation.shape != nib.load(str(mask_file)).shape[:3]:
+                logger.warning("Clusters unnamed: the maps are not on Harvard-Oxford's 2 mm MNI grid")
+                return None
+            return atlas
+
+        results_report = R.write_after_run(
+            stats_dir, tissue, R.RandomiseRun(randomise_dir, merged_file),
+            design_dir=stats_dir, mask=mask_file, atlas=regions, logger=logger,
+            mask_name="brain mask", analysis_id=analysis_id("anat", "vbm", analysis_name or tissue),
+            title=title or f"VBM {tissue}", **({"description": description} if description else {}),
+            analysis_type="vbm", modality="anat", space=R.FSL_MNI, background=background)
+
     # Save results summary
     results = {
         'timestamp': timestamp,
@@ -810,6 +853,9 @@ def run_vbm_analysis(
             'glm_summary': glm_summary
         })
 
+    results['analysis_folder'] = (None if results_report is None else
+                                  "conforms" if results_report.ok else "does not conform (see the log)")
+
     results_file = stats_dir / 'vbm_results.json'
     with open(results_file, 'w') as f:
         json.dump(results, f, indent=2, default=str)
@@ -826,7 +872,11 @@ def run_vbm_analysis(
 
     if glm_result:
         logger.info(f"GLM output: {glm_dir}")
-        logger.info(f"  ✓ {len([c for c in glm_summary['contrasts'] if c['significant']])} / {len(glm_summary['contrasts'])} significant contrasts (z > {z_threshold})")
+        # summarize_glm_results: {contrast: {'thresholded': {correction: {'n_significant_voxels'}}}}
+        for name, c in glm_summary['contrasts'].items():
+            counts = ", ".join(f"{k}: {v.get('n_significant_voxels', 0)} voxels"
+                               for k, v in c['thresholded'].items())
+            logger.info(f"  {name}: {counts}")
 
     logger.info(f"Log: {log_file}")
     logger.info("=" * 80 + "\n")
@@ -896,23 +946,16 @@ if __name__ == '__main__':
         help='VBM directory (from prepare step)'
     )
     analyze_parser.add_argument(
-        '--participants',
+        '--design-dir',
         type=Path,
         required=True,
-        help='Participants TSV file'
+        help='The pre-generated design: design.mat, design.con, participants_matched.tsv '
+             '(and design.json, its record, for the analysis folder)'
     )
-    analyze_parser.add_argument(
-        '--design',
-        type=str,
-        required=True,
-        help='Design formula (e.g., "age + sex")'
-    )
-    analyze_parser.add_argument(
-        '--contrasts',
-        type=str,
-        required=True,
-        help='Comma-separated contrast names (e.g., "age_positive,age_negative")'
-    )
+    analyze_parser.add_argument('--name', help="the analysis's name in its id, anat/vbm/<name> "
+                                               "(default: the tissue)")
+    analyze_parser.add_argument('--title', help="the analysis folder's title")
+    analyze_parser.add_argument('--description', help="the analysis folder's description")
     analyze_parser.add_argument(
         '--method',
         type=str,
@@ -981,26 +1024,19 @@ if __name__ == '__main__':
         print("=" * 80)
 
     elif args.command == 'analyze':
-        # Parse contrasts
-        contrast_names = [c.strip() for c in args.contrasts.split(',')]
-
-        # Parse formula to build proper contrast vectors based on design matrix structure
-        # The contrasts will be built dynamically after creating the design matrix
-        # This placeholder will be replaced by actual contrast vectors from design matrix columns
-        contrasts = {}
-        for name in contrast_names:
-            contrasts[name] = None  # Will be filled after design matrix creation
-
-        # Run VBM analysis
+        # The design comes pre-generated (design.mat, design.con, participants_matched.tsv).
+        # Until 2026-12-03 this passed a formula and contrast names to an older signature of
+        # run_vbm_analysis and failed before running.
         results = run_vbm_analysis(
             vbm_dir=args.vbm_dir,
-            participants_file=args.participants,
-            formula=args.design,
-            contrasts=contrasts,
+            design_dir=args.design_dir,
             method=args.method,
             n_permutations=args.n_permutations,
             tfce=not args.no_tfce,
-            z_threshold=args.z_threshold
+            z_threshold=args.z_threshold,
+            analysis_name=args.name,
+            title=args.title,
+            description=args.description,
         )
 
         print("\n" + "=" * 80)
@@ -1008,7 +1044,9 @@ if __name__ == '__main__':
         print("=" * 80)
         print(f"Subjects: {results['n_subjects']}")
         print(f"Contrasts: {', '.join(results['contrasts'])}")
-        print(f"Results: {results['randomise_dir']}")
+        print(f"Results: {results.get('randomise_dir') or results.get('glm_dir')}")
+        if results.get('analysis_folder'):
+            print(f"Analysis folder: {results['analysis_folder']}")
         print("=" * 80)
 
     else:

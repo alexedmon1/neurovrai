@@ -462,6 +462,47 @@ def write_randomise_analysis(
         strict=strict)
 
 
+def write_after_run(
+    output_dir: Path,
+    measure: str,
+    run: RandomiseRun,
+    *,
+    design_dir: Path,
+    mask: Path | None,
+    atlas=None,
+    logger: logging.Logger | None = None,
+    **folder,
+):
+    """The end of a runner (TBSS, VBM): its run as an analysis folder, or why not, in the log.
+
+    Written when the design has its record (``design.json``: what each row, column and
+    contrast is), which a runner cannot make up; otherwise the log says how to write the
+    folder later. ``atlas`` may be a callable (FSL's atlases load only where FSL is). A run
+    that cannot be described is logged, not raised: randomise has already finished.
+    ``folder`` is passed on to :func:`write_randomise_analysis`.
+    """
+    log = logger or logging.getLogger(__name__)
+    if mask is None:
+        log.warning("No analysis folder: no mask to read the run over")
+        return None
+    if not (Path(design_dir) / "design.json").exists():
+        log.warning(
+            "No analysis folder: the design has no design.json (its record: what each row, column "
+            "and contrast is). Write it (stats.design_record.write_design, or "
+            "analysis.results.load_design_record with the factor levels), then the folder with "
+            "analysis.results.write_randomise_analysis.")
+        return None
+    try:
+        record = load_design_record(design_dir)
+        folder.setdefault("description", record.get("summary") or folder.get("title"))
+        return write_randomise_analysis(
+            output_dir, {measure: run}, design_dir=design_dir, design_record=record, mask=mask,
+            atlas=atlas() if callable(atlas) else atlas, **{"strict": False, **folder})
+    except Exception as e:  # noqa: BLE001 - logged; the run itself has finished
+        log.error(f"No analysis folder: {e}", exc_info=True)
+        return None
+
+
 # ------------------------------------------------------------------------------- TBSS ---
 TBSS_METRICS = ("FA", "MD", "AD", "RD", "MK", "AK", "RK", "KFA", "FICVF", "ODI", "FISO")
 
