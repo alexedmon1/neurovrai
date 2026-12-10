@@ -1,6 +1,7 @@
 """neurovrai's analysis folders: design records, randomise logs, and a whole folder that conforms.
 
-No FSL: a randomise run is written by hand (maps and log), as neurofaune's tests do.
+No FSL: a randomise run is written by hand (maps and log). The whole-folder test needs the
+optional Lumière and skips without it.
 """
 import json
 
@@ -116,8 +117,10 @@ def _run(run_dir, data_file, X, C, mask, rng, uncorrp=True, flags="-n 5000 -T --
 
 
 def test_a_two_measure_analysis_folder_conforms(tmp_path):
-    from lumiere import check
-    from neurofaune.analysis.stats.readout import Atlas
+    lumiere = pytest.importorskip("lumiere")
+    from neurovrai.analysis.stats.readout import Atlas
+
+    check = lumiere.check
 
     rng = np.random.default_rng(0)
     design = tmp_path / "design"
@@ -140,7 +143,7 @@ def test_a_two_measure_analysis_folder_conforms(tmp_path):
     parc = np.zeros(SHAPE, np.int32)
     parc[mask] = 1
     parc[4:][mask[4:]] = 2
-    atlas = Atlas(parc, {1: "Tract L", 2: "Tract R"}, {1: "left", 2: "right"})
+    atlas = Atlas(parc, {1: "Tract L", 2: "Tract R"}, {1: "L", 2: "R"})
 
     rep = R.write_randomise_analysis(
         out, runs, design_dir=design, design_record=record, mask=stats / "mask.nii.gz",
@@ -154,10 +157,41 @@ def test_a_two_measure_analysis_folder_conforms(tmp_path):
     assert any("FA were run without --uncorrp" in c for c in a["caveats"])
     assert a["design"]["groups"] == {"Controlled": 6, "Uncontrolled": 6}
     assert {m["axes"] for m in a["maps"]} == {"LAS"}
+    # what Lumière's standard brain figures need (results specification 0.5)
+    assert a["spec_version"] == "0.5.0"
+    assert all(m["stat"]["name"] == "t" and m["stat"]["df"] == 8 for m in a["maps"] if m["kind"] == "stat")
+    assert [(c["id"], c.get("opposite")) for c in a["contrasts"]] == [
+        ("mriglu_positive", "mriglu_negative"), ("mriglu_negative", "mriglu_positive"), ("age_positive", None)]
+    effects = [m for m in a["maps"] if m["kind"] == "effect"]
+    assert len(effects) == 6 and {m["effect"]["measure"] for m in effects} == {"d"}
+    d = nib.load(str(out / "MD" / "randomise_ageyr" / "randomise_cohend1.nii.gz")).get_fdata()
+    t = nib.load(str(out / "MD" / "randomise_ageyr" / "randomise_tstat1.nii.gz")).get_fdata()
+    XtX = np.linalg.inv(X.T @ X)
+    assert np.allclose(d, t * np.sqrt(C[0] @ XtX @ C[0]), atol=1e-5)
+    assert not check(out)[0].warnings, check(out)[0].warnings
     prov = json.loads((out / "provenance.json").read_text())
-    assert [g["Name"] for g in prov["generated_by"]][:2] == ["neurovrai", "neurofaune"]
+    names = [g["Name"] for g in prov["generated_by"]]
+    assert names[0] == "neurovrai" and "neurofaune" not in names
     tests = pd.read_csv(out / "tests.csv")
     assert set(tests.metric) == {"FA", "MD"} and len(tests) == 6
+    clusters = pd.read_csv(out / "clusters.csv")
+    assert clusters.crosses_midline.all()                 # the block spans both labels
+
+
+def test_fsl_atlas_hemispheres_are_the_ones_the_readout_reads(monkeypatch, tmp_path):
+    """crosses_midline looks for "L" and "R"; until 2026-12-02 fsl_atlas wrote "left" / "right",
+    so no cluster ever crossed the midline."""
+    from types import SimpleNamespace
+
+    atlases = pytest.importorskip("fsl.data.atlases")
+    img = tmp_path / "atlas.nii.gz"
+    _save(img, np.zeros(SHAPE))
+    labels = [SimpleNamespace(value=v, name=n) for v, n in
+              ((0, "Unclassified"), (1, "Tract L"), (2, "Tract R"), (3, "Left Thalamus"), (4, "Midline"))]
+    desc = SimpleNamespace(atlasType="label", images=[str(img)], pixdims=[(1.0, 1.0, 1.0)], labels=labels)
+    monkeypatch.setattr(atlases, "rescanAtlases", lambda: None)
+    monkeypatch.setattr(atlases, "getAtlasDescription", lambda _: desc)
+    assert R.fsl_atlas("x").hemispheres == {1: "L", 2: "R", 3: "L"}
 
 
 def test_measures_run_differently_are_refused(tmp_path):
@@ -180,12 +214,12 @@ def test_measures_run_differently_are_refused(tmp_path):
 
 
 def test_combined_atlases_keep_the_first_and_shift_the_rest():
-    from neurofaune.analysis.stats.readout import Atlas
+    from neurovrai.analysis.stats.readout import Atlas
 
     a = Atlas(np.array([[1, 0], [0, 0]], np.int32), {1: "Cortex A"})
     b = Atlas(np.array([[3, 3], [0, 4]], np.int32), {3: "Left Thalamus", 4: "Right Putamen"},
-              {3: "left", 4: "right"})
+              {3: "L", 4: "R"})
     c = R.combine_atlases(a, b)
     assert c.parcellation.tolist() == [[1, 103], [0, 104]]
     assert c.names == {1: "Cortex A", 103: "Left Thalamus", 104: "Right Putamen"}
-    assert c.hemispheres == {103: "left", 104: "right"}
+    assert c.hemispheres == {103: "L", 104: "R"}

@@ -3,7 +3,7 @@
 **Production-ready MRI preprocessing, group analysis, and network neuroscience.**
 
 [![Python](https://img.shields.io/badge/python-3.13%2B-brightgreen.svg)](https://www.python.org/)
-[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache_2.0-green.svg)](LICENSE)
 
 ## Overview
 
@@ -591,7 +591,7 @@ If you use neurovrai, please cite the underlying tools:
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
+Apache License 2.0 - see [LICENSE](LICENSE) for details.
 
 ## Support
 

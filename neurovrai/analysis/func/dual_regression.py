@@ -146,8 +146,8 @@ def run_dual_regression(
         design_mat: Design matrix for group statistics (optional, FSL .mat format)
         contrast_con: Contrast file for group statistics (optional, FSL .con format)
         n_permutations: Number of permutations for randomise (default: 5000)
-        demean: Demean time courses (default: True)
-        des_norm: Variance normalize time courses (default: False)
+        demean: kept for callers; FSL always demeans, so False is refused
+        des_norm: variance-normalise the stage-2 regressors (default: False; FSL recommends True)
         validate_inputs: Validate inputs before running (default: True)
 
     Returns:
@@ -161,6 +161,12 @@ def run_dual_regression(
             subject_list.txt - List of input files
             command.log - Dual regression command and output
     """
+    if not demean:
+        raise ValueError("FSL's dual_regression always demeans the time courses (fsl_glm --demean "
+                         "in stages 1 and 2); it has no option not to")
+    if bool(design_mat) != bool(contrast_con):
+        raise ValueError("give design_mat and contrast_con together (or neither, for the group mean)")
+
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -212,22 +218,22 @@ def run_dual_regression(
 
     logger.info(f"Created subject list: {subject_list_file}")
 
-    # Build dual_regression command
+    # Build dual_regression command, in FSL's order (v0.6):
+    #   <group_IC_maps> <des_norm> <design.mat> <design.con> <n_perm> <output_directory> <inputs...>
+    # or "-1" for design.mat and design.con together (group mean). Before 2026-12-03 a demean
+    # flag was passed as an extra second argument and design.con never, which shifted every
+    # argument after it.
+    design = ([str(Path(design_mat).resolve()), str(Path(contrast_con).resolve())]
+              if design_mat else ['-1'])
     cmd = [
         'dual_regression',
         str(group_ic_maps.resolve()),
-        '1' if demean else '0',
-        str(design_mat.resolve()) if design_mat else '-1',
+        '1' if des_norm else '0',
+        *design,
         str(n_permutations) if design_mat else '1',
         str(output_dir.resolve()),
         *(str(f.resolve()) for f in subject_files)
     ]
-
-    # Add des_norm if needed
-    if des_norm:
-        cmd.insert(3, '1')
-    else:
-        cmd.insert(3, '0')
 
     logger.info("Running dual regression...")
     logger.info(f"Command: {' '.join(cmd)}")
@@ -359,14 +365,9 @@ def main():
         help='Number of permutations for randomise (default: 5000)'
     )
     parser.add_argument(
-        '--no-demean',
-        action='store_true',
-        help='Do not demean time courses'
-    )
-    parser.add_argument(
         '--des-norm',
         action='store_true',
-        help='Variance normalize time courses'
+        help='Variance-normalise the stage-2 regressors (FSL recommends it)'
     )
 
     args = parser.parse_args()
@@ -383,7 +384,6 @@ def main():
         design_mat=args.design,
         contrast_con=args.contrasts,
         n_permutations=args.n_permutations,
-        demean=not args.no_demean,
         des_norm=args.des_norm
     )
 

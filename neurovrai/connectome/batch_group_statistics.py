@@ -251,6 +251,43 @@ def find_connectivity_matrices(
     return matrix_files, subject_ids
 
 
+def matrix_meta(matrix_files: List[Path]) -> Tuple[Optional[List[str]], Optional[str]]:
+    """The ROI names every subject's matrix shares (fc_roi_names.txt beside it), and the
+    matrices' units (fc_summary.json's fisher_z); None where they are missing or differ."""
+    names, z = None, set()
+    for f in matrix_files:
+        nf = Path(f).parent / "fc_roi_names.txt"
+        if not nf.exists():
+            return None, None
+        these = [line.strip() for line in nf.read_text().splitlines() if line.strip()]
+        if names is None:
+            names = these
+        elif these != names:
+            return None, None
+        sf = Path(f).parent / "fc_summary.json"
+        z.add(json.loads(sf.read_text()).get("fisher_z") if sf.exists() else None)
+    units = {True: "Fisher z", False: "Pearson r"}.get(z.pop()) if len(z) == 1 else None
+    return names, units
+
+
+def write_spec_folder(kind: str, write, files: List[Path], logger: logging.Logger):
+    """The run as an analysis folder for the results specification (connectome.results);
+    logged, not raised: the statistics have already been computed and saved."""
+    names, units = matrix_meta(files)
+    if names is None:
+        logger.warning(f"No {kind} analysis folder: the subjects' fc_roi_names.txt are missing or "
+                       "differ, so the edges cannot be named")
+        return None
+    try:
+        report = write(names, units or "the matrices' units (fc_summary.json not found)")
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"No {kind} analysis folder: {e}", exc_info=True)
+        return None
+    if report is not None:
+        logger.info(f"{kind} analysis folder: {'conforms' if report.ok else 'does not conform (see above)'}")
+    return report
+
+
 def run_group_average(
     study_root: Path,
     atlas: str,
@@ -362,6 +399,13 @@ def run_group_comparison(
 
     logger.info(f"\n✓ Results saved to: {output_dir}")
 
+    from neurovrai.connectome.results import contrast_id, write_edgewise_results
+    write_spec_folder("edgewise", lambda names, units: write_edgewise_results(
+        output_dir, results, names, group_a=group1_name, group_b=group2_name, atlas=atlas,
+        name=f"{atlas}_{contrast_id(group1_name, group2_name)}", paired=paired, units=units,
+        inputs=[{"path": str(f)} for f in group1_files + group2_files]),
+        group1_files + group2_files, logger)
+
     return {
         'status': 'success',
         'output_dir': str(output_dir),
@@ -381,7 +425,8 @@ def run_nbs_analysis(
     threshold: float,
     n_permutations: int,
     alpha: float,
-    logger: logging.Logger
+    logger: logging.Logger,
+    seed: Optional[int] = None,
 ) -> Dict:
     """Run Network-Based Statistic analysis"""
     logger.info("="*80)
@@ -422,10 +467,19 @@ def run_nbs_analysis(
         threshold=threshold,
         n_permutations=n_permutations,
         alpha=alpha,
-        output_dir=output_dir
+        output_dir=output_dir,
+        seed=seed,
     )
 
     logger.info(f"\n✓ Results saved to: {output_dir}")
+
+    from neurovrai.connectome.results import contrast_id, write_nbs_results
+    write_spec_folder("NBS", lambda names, units: write_nbs_results(
+        output_dir, results, names, group_a=group1_name, group_b=group2_name,
+        n_a=len(group1_ids), n_b=len(group2_ids), atlas=atlas,
+        name=f"{atlas}_{contrast_id(group1_name, group2_name)}",
+        inputs=[{"path": str(f)} for f in group1_files + group2_files]),
+        group1_files + group2_files, logger)
 
     return {
         'status': 'success',
@@ -563,6 +617,12 @@ def main():
     )
 
     parser.add_argument(
+        '--seed',
+        type=int,
+        help='Seed for the NBS permutations (default: unseeded, so a re-run differs slightly)'
+    )
+
+    parser.add_argument(
         '--verbose',
         action='store_true',
         help='Enable verbose logging'
@@ -674,7 +734,8 @@ def main():
             threshold=args.nbs_threshold,
             n_permutations=args.n_permutations,
             alpha=args.alpha,
-            logger=logger
+            logger=logger,
+            seed=args.seed,
         )
 
     # Report final status

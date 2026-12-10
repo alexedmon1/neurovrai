@@ -73,13 +73,24 @@ def run_fsl_cluster(
     if output_dir is not None:
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
-        thresh_file = output_dir / "thresh_mask.nii.gz"
+        thresh_file = output_dir / "significant_stat.nii.gz"
     else:
         import tempfile
         temp_dir = tempfile.mkdtemp()
-        thresh_file = Path(temp_dir) / "thresh_mask.nii.gz"
+        thresh_file = Path(temp_dir) / "significant_stat.nii.gz"
 
-    thresh_img = nib.Nifti1Image(sig_mask, corrp_img.affine, corrp_img.header)
+    # The statistic inside the significance mask, everything else just below the smallest
+    # significant value: FSL cluster's threshold is inclusive, so thresholding at that value
+    # keeps exactly the significant voxels, each with its own statistic for the peak.
+    # (Clustering the raw statistic at --thresh=0 ignored the mask, and found no clusters.)
+    stat_img = nib.load(stat_file)
+    stat_data = np.asarray(stat_img.get_fdata(), dtype=np.float32)
+    if stat_data.shape != corrp_data.shape:
+        raise ClusterReportError(f"{stat_file} and {corrp_file} are on different grids")
+    floor = float(stat_data[sig_mask > 0].min())
+    masked = np.where(sig_mask > 0, stat_data, floor - 1.0).astype(np.float32)
+    thresh_img = nib.Nifti1Image(masked, stat_img.affine, stat_img.header)
+    thresh_img.set_data_dtype(np.float32)
     nib.save(thresh_img, thresh_file)
 
     # Run FSL cluster command
@@ -87,10 +98,10 @@ def run_fsl_cluster(
 
     cmd = [
         'cluster',
-        '--in=' + str(stat_file),
-        '--thresh=0',  # Already thresholded via mask
+        '--in=' + str(thresh_file),
+        '--thresh=' + repr(floor),
         '--mm',  # Output coordinates in mm
-        '--min=' + str(min_cluster_size)
+        '--minextent=' + str(min_cluster_size),  # not --min: that finds minima, the clusters below the threshold
     ]
 
     try:
@@ -143,15 +154,16 @@ def parse_cluster_output(cluster_output: str) -> pd.DataFrame:
     if header_idx is None:
         return pd.DataFrame()
 
-    # Parse header
+    # Parse header: tab-separated, and the names have spaces in them ("Cluster Index",
+    # "MAX X (mm)"), so split on tabs, not whitespace
     header_line = lines[header_idx]
-    headers = header_line.split()
+    headers = [h.strip() for h in header_line.split('\t')]
 
     # Parse data lines
     data = []
     for line in lines[header_idx + 1:]:
         if line.strip():
-            values = line.split()
+            values = line.strip().split('\t')
             if len(values) == len(headers):
                 data.append(values)
 
@@ -161,7 +173,7 @@ def parse_cluster_output(cluster_output: str) -> pd.DataFrame:
     df = pd.DataFrame(data, columns=headers)
 
     # Convert numeric columns
-    numeric_cols = ['Voxels', 'MAX', 'MAX X (mm)', 'MAX Y (mm)', 'MAX Z (mm)',
+    numeric_cols = ['Cluster Index', 'Voxels', 'MAX', 'MAX X (mm)', 'MAX Y (mm)', 'MAX Z (mm)',
                     'COG X (mm)', 'COG Y (mm)', 'COG Z (mm)']
 
     for col in numeric_cols:

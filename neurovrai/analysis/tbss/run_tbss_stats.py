@@ -5,29 +5,23 @@ TBSS Statistical Analysis Workflow
 Runs group-level statistical analysis on prepared TBSS data using FSL randomise.
 
 This workflow:
-1. Loads participant data and filters to match prepared subjects
-2. Generates design matrix and contrasts from model formula
-3. Executes FSL randomise with TFCE for nonparametric inference
+1. Checks the prepared data (prepare_tbss.py: subject_manifest.json, stats/all_<metric>_skeletonised)
+2. Copies the pre-generated design (design.mat, design.con; design.json, its record, when there is one)
+3. Executes FSL randomise with 2-D TFCE (the skeleton setting) for nonparametric inference
 4. Extracts significant clusters and generates reports
-5. Supports multiple iterations with different models on same prepared data
-
-Prerequisites:
-- Completed TBSS data preparation (prepare_tbss.py)
-- Participants CSV with demographic/clinical data
-- Contrast specifications (inline or YAML file)
+5. Writes the analysis folder for the results specification when the design has its record
 
 Usage:
     python -m neurovrai.analysis.tbss.run_tbss_stats \\
-        --data-dir /study/analysis/tbss_FA/ \\
-        --participants participants.csv \\
-        --formula "age + sex + exposure" \\
-        --contrasts contrasts.yaml \\
-        --output-dir /study/analysis/tbss_FA/model_age_sex_exposure/
+        --data-dir /study/analysis/tbss/ \\
+        --design-dir /study/designs/tbss/ \\
+        --output-dir /study/analysis/tbss/FA_model1/
 """
 
 import argparse
 import json
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -143,27 +137,19 @@ def validate_prepared_data(data_dir: Path) -> Dict:
 
     metric = manifest.get('metric', 'FA')
 
-    # Look for skeleton data
-    skeleton_dir = data_dir / metric
-    if not skeleton_dir.exists():
-        skeleton_dir = data_dir / "FA"  # Fallback
-
-    if not skeleton_dir.exists():
+    # Look for skeleton data: prepare_tbss writes <data_dir>/stats/all_<metric>_skeletonised
+    # (TBSS's own layout); <data_dir>/<metric>/ is an older layout. Never another metric's file:
+    # until 2026-12-03 a missing all_<metric> fell back to all_FA, analysing FA under the
+    # metric's name.
+    candidates = [data_dir / "stats", data_dir / metric]
+    skeleton_dir = next((d for d in candidates if (d / f"all_{metric}_skeletonised.nii.gz").exists()),
+                        None)
+    if skeleton_dir is None:
         raise FileNotFoundError(
-            f"TBSS skeleton directory not found: {skeleton_dir}\n"
+            f"all_{metric}_skeletonised.nii.gz not found in {' or '.join(map(str, candidates))}\n"
             "Did you run prepare_tbss.py?"
         )
-
     skeleton_file = skeleton_dir / f"all_{metric}_skeletonised.nii.gz"
-    if not skeleton_file.exists():
-        # Try generic name
-        skeleton_file = skeleton_dir / "all_FA_skeletonised.nii.gz"
-
-    if not skeleton_file.exists():
-        raise FileNotFoundError(
-            f"Skeletonised data not found in {skeleton_dir}\n"
-            "Expected: all_{metric}_skeletonised.nii.gz"
-        )
 
     # Look for skeleton mask
     mask_file = skeleton_dir / "mean_FA_skeleton_mask.nii.gz"
@@ -192,7 +178,10 @@ def run_tbss_statistical_analysis(
     cluster_threshold: float = 0.95,
     min_cluster_size: int = 10,
     z_threshold: float = 2.3,
-    seed: Optional[int] = None
+    seed: Optional[int] = None,
+    analysis_name: Optional[str] = None,
+    title: Optional[str] = None,
+    description: Optional[str] = None,
 ) -> Dict:
     """
     Main workflow: Run statistical analysis on prepared TBSS data
@@ -201,21 +190,25 @@ def run_tbss_statistical_analysis(
         data_dir: Directory containing prepared TBSS data
         design_dir: Directory with pre-generated design matrices (design.mat, design.con)
         output_dir: Output directory for analysis results
-        method: Statistical method ('randomise', 'glm', or 'both')
+        method: 'randomise' (the only one: the FSL GLM path's helpers were removed in
+            f631d4e when VBM moved to nilearn; 'glm' and 'both' are refused)
         n_permutations: Number of permutations for randomise
         tfce: Use Threshold-Free Cluster Enhancement (randomise only)
         cluster_threshold: Threshold for cluster extraction (0.95 = p<0.05 for randomise)
         min_cluster_size: Minimum cluster size in voxels
-        z_threshold: Z-score threshold for GLM (default: 2.3 ≈ p<0.01)
+        z_threshold: unused (the GLM path); kept for callers
         seed: Random seed for reproducibility
+        analysis_name: the analysis's name in its id, dwi/tbss/<name> (default: the metric)
+        title, description: the analysis folder's (defaults from the metric and design record)
 
     Returns:
         Dictionary with analysis results and output paths
     """
     # Validate method
-    valid_methods = ['randomise', 'glm', 'both']
-    if method not in valid_methods:
-        raise ValueError(f"Invalid method '{method}'. Must be one of: {valid_methods}")
+    if method != 'randomise':
+        raise ValueError(
+            f"method {method!r}: TBSS statistics run randomise only. The FSL GLM path called "
+            "helpers removed in f631d4e (run_fsl_glm, threshold_zstat) and could not run.")
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -265,11 +258,10 @@ def run_tbss_statistical_analysis(
     if source_design_summary.exists():
         with open(source_design_summary, 'r') as f:
             design_summary = json.load(f)
-        logger.info(f"✓ Design summary loaded:")
-        logger.info(f"    Subjects: {design_summary['n_subjects']}")
-        logger.info(f"    Predictors: {design_summary['n_predictors']}")
-        logger.info(f"    Columns: {design_summary['columns']}")
-        logger.info(f"    Contrasts ({design_summary['n_contrasts']}): {design_summary['contrasts']}")
+        logger.info("✓ Design summary loaded:")
+        for key in ('n_subjects', 'n_predictors', 'columns', 'contrasts'):
+            if key in design_summary:
+                logger.info(f"    {key}: {design_summary[key]}")
         contrast_names = design_summary['contrasts']
     else:
         logger.warning(f"Design summary not found: {source_design_summary}")
@@ -287,10 +279,15 @@ def run_tbss_statistical_analysis(
     # Validate design alignment with TBSS data
     from neurovrai.analysis.utils.design_validation import validate_design_alignment
     
+    # The 4-D file's volumes are in prepare_tbss's subject_list.txt order; the design's rows
+    # must be in the same order. (Until 2026-12-03 this compared the participants file with
+    # itself, and read a key prepared_files never had.)
+    volume_ids = [line.strip() for line in
+                  Path(prepared_files['subject_list_file']).read_text().splitlines() if line.strip()]
     validation_result = validate_design_alignment(
         design_dir=design_dir,
-        mri_files=[prepared_files['all_FA']],
-        subject_ids=subject_list,
+        mri_files=[prepared_files['skeleton_file']],
+        subject_ids=volume_ids,
         analysis_type=f"TBSS {prepared_files['metric']}"
     )
 
@@ -308,156 +305,82 @@ def run_tbss_statistical_analysis(
 
     logger.info(f"✓ Copied design files to output directory")
 
-    contrast_names = [c['name'] for c in contrasts]
+    if (design_dir / 'design.json').exists():
+        shutil.copy(design_dir / 'design.json', output_dir / 'design.json')
 
-    # Step 3: Run statistical analysis (randomise and/or GLM)
-    if method in ['randomise', 'both']:
-        logger.info("\n" + "=" * 80)
-        logger.info("[Step 3a] Running FSL Randomise (Nonparametric)")
-        logger.info("=" * 80)
+    # Step 3: randomise
+    logger.info("\n" + "=" * 80)
+    logger.info("[Step 3] Running FSL Randomise (Nonparametric)")
+    logger.info("=" * 80)
 
-        randomise_dir = output_dir / "randomise_output"
+    randomise_dir = output_dir / "randomise_output"
+    randomise_result = run_randomise(
+        input_file=prepared_files['skeleton_file'],
+        design_mat=design_mat_file,
+        contrast_con=design_con_file,
+        output_dir=randomise_dir,
+        mask=prepared_files['mask_file'],
+        n_permutations=n_permutations,
+        tfce=tfce,
+        tfce_2d=True,  # skeleton data: 2-D TFCE
+        seed=seed
+    )
+    logger.info(f"✓ Randomise completed in {randomise_result['elapsed_time']:.1f} seconds")
 
-        randomise_result = run_randomise(
-            input_file=prepared_files['skeleton_file'],
-            design_mat=Path(design_result['design_mat_file']),
-            contrast_con=Path(design_result['contrast_con_file']),
-            output_dir=randomise_dir,
-            mask=prepared_files['mask_file'],
-            n_permutations=n_permutations,
-            tfce=tfce,
-            tfce_2d=True,  # skeleton data: 2-D TFCE
-            seed=seed
-        )
+    # Step 4: clusters and reports
+    logger.info("\n" + "=" * 80)
+    logger.info("[Step 4] Extracting clusters and generating reports")
+    logger.info("=" * 80)
+    summarize_results(randomise_dir, threshold=cluster_threshold)
+    cluster_results = generate_reports_for_all_contrasts(
+        randomise_output_dir=randomise_dir,
+        output_dir=output_dir / "cluster_reports_randomise",
+        contrast_names=contrast_names,
+        threshold=cluster_threshold,
+        min_cluster_size=min_cluster_size
+    )
 
-        logger.info(f"✓ Randomise completed in {randomise_result['elapsed_time']:.1f} seconds")
+    # Step 5: the analysis folder for the results specification (tables always; with
+    # neurovrai[results], also the column dictionaries, analysis.json and provenance.json)
+    from neurovrai.analysis import results as R
+    from neurovrai.analysis.stats.readout_results import analysis_id
 
-        # Summarize randomise results
-        logger.info("\n" + "=" * 80)
-        logger.info("[Step 4a] Summarizing Randomise results")
-        logger.info("=" * 80)
+    metric = prepared_files['metric']
+    fsldir = Path(os.environ.get("FSLDIR", "/usr/local/fsl"))
+    results_report = R.write_after_run(
+        output_dir, metric, R.RandomiseRun(randomise_dir, prepared_files['skeleton_file']),
+        design_dir=output_dir, mask=prepared_files['mask_file'],
+        atlas=lambda: R.fsl_atlas("jhu-labels", 1.0), logger=logger,
+        mask_name="TBSS skeleton", analysis_id=analysis_id("dwi", "tbss", analysis_name or metric),
+        title=title or f"TBSS {metric}",
+        **({"description": description} if description else {}),
+        analysis_type="tbss", modality="dwi", space=R.FSL_MNI,
+        background=fsldir / "data" / "standard" / "FMRIB58_FA_1mm.nii.gz")
 
-        randomise_summary = summarize_results(randomise_dir, threshold=cluster_threshold)
-
-        # Extract clusters and generate reports
-        logger.info("\n" + "=" * 80)
-        logger.info("[Step 5a] Extracting clusters and generating Randomise reports")
-        logger.info("=" * 80)
-
-        cluster_reports_dir = output_dir / "cluster_reports_randomise"
-
-        cluster_results = generate_reports_for_all_contrasts(
-            randomise_output_dir=randomise_dir,
-            output_dir=cluster_reports_dir,
-            contrast_names=contrast_names,
-            threshold=cluster_threshold,
-            min_cluster_size=min_cluster_size
-        )
-
-    if method in ['glm', 'both']:
-        step_num = 'Step 3b' if method == 'both' else 'Step 3'
-        logger.info("\n" + "=" * 80)
-        logger.info(f"[{step_num}] Running FSL GLM (Parametric)")
-        logger.info("=" * 80)
-
-        glm_dir = output_dir / "glm_output"
-
-        glm_result = run_fsl_glm(
-            input_file=prepared_files['skeleton_file'],
-            design_mat=Path(design_result['design_mat_file']),
-            contrast_con=Path(design_result['contrast_con_file']),
-            output_dir=glm_dir,
-            mask=prepared_files['mask_file']
-        )
-
-        logger.info(f"✓ FSL GLM completed in {glm_result['elapsed_time']:.1f} seconds")
-
-        # Threshold and summarize GLM results
-        step_num = 'Step 4b' if method == 'both' else 'Step 4'
-        logger.info("\n" + "=" * 80)
-        logger.info(f"[{step_num}] Thresholding and summarizing GLM results")
-        logger.info("=" * 80)
-
-        threshold_dir = glm_dir / "thresholded"
-        threshold_result = threshold_zstat(
-            zstat_file=Path(glm_result['output_files']['zstat']),
-            output_dir=threshold_dir,
-            z_threshold=z_threshold,
-            cluster_threshold=min_cluster_size,
-            mask=prepared_files['mask_file']
-        )
-
-        glm_summary = summarize_glm_results(
-            output_dir=glm_dir,
-            contrast_names=contrast_names,
-            z_threshold=z_threshold
-        )
-
-    # Final summary
+    n_sig = sum(1 for r in cluster_results['reports'] if r['significant'])
     logger.info("\n" + "=" * 80)
     logger.info("ANALYSIS COMPLETE")
     logger.info("=" * 80)
     logger.info(f"Output directory: {output_dir}")
-    logger.info(f"  Design files: {output_dir}")
+    logger.info(f"  Randomise results: {randomise_dir}")
+    logger.info(f"  Cluster reports: {output_dir / 'cluster_reports_randomise'}")
+    logger.info(f"  {n_sig}/{len(contrast_names)} contrasts showed significant clusters")
+    for report in cluster_results['reports']:
+        if report['significant']:
+            logger.info(f"    ✓ {report['contrast_name']}: {report['n_clusters']} clusters, "
+                        f"{report['total_voxels']} voxels")
+        else:
+            logger.info(f"    ✗ {report['contrast_name']}: No significant clusters")
 
-    if randomise_result:
-        logger.info(f"  Randomise results: {output_dir / 'randomise_output'}")
-        logger.info(f"  Cluster reports (Randomise): {output_dir / 'cluster_reports_randomise'}")
-
-    if glm_result:
-        logger.info(f"  GLM results: {output_dir / 'glm_output'}")
-        logger.info(f"  GLM thresholded: {output_dir / 'glm_output' / 'thresholded'}")
-
-    logger.info("\nSignificant findings:")
-
-    if randomise_result and cluster_results:
-        n_sig = sum(1 for r in cluster_results['reports'] if r['significant'])
-        logger.info(f"\n  Randomise (nonparametric):")
-        logger.info(f"    {n_sig}/{len(contrasts)} contrasts showed significant clusters")
-
-        for report in cluster_results['reports']:
-            if report['significant']:
-                logger.info(f"      ✓ {report['contrast_name']}: {report['n_clusters']} clusters, "
-                           f"{report['total_voxels']} voxels")
-            else:
-                logger.info(f"      ✗ {report['contrast_name']}: No significant clusters")
-
-    if glm_result:
-        logger.info(f"\n  GLM (parametric, z > {z_threshold}):")
-        n_sig_glm = sum(1 for c in glm_summary['contrasts'] if c['significant'])
-        logger.info(f"    {n_sig_glm}/{len(contrasts)} contrasts showed significant voxels")
-
-        for contrast in glm_summary['contrasts']:
-            if contrast['significant']:
-                logger.info(f"      ✓ {contrast['name']}: {contrast['n_positive_voxels']} pos, "
-                           f"{contrast['n_negative_voxels']} neg voxels")
-            else:
-                logger.info(f"      ✗ {contrast['name']}: No significant voxels")
-
-    logger.info("=" * 80)
-
-    result_dict = {
+    return {
         'success': True,
         'output_dir': str(output_dir),
-        'design_result': design_result,
-        'method': method
+        'method': method,
+        'randomise_result': randomise_result,
+        'cluster_results': cluster_results,
+        'n_significant_contrasts_randomise': n_sig,
+        'results_report': results_report,
     }
-
-    if randomise_result:
-        result_dict['randomise_result'] = randomise_result
-        result_dict['cluster_results'] = cluster_results
-        result_dict['n_significant_contrasts_randomise'] = sum(
-            1 for r in cluster_results['reports'] if r['significant']
-        )
-
-    if glm_result:
-        result_dict['glm_result'] = glm_result
-        result_dict['glm_summary'] = glm_summary
-        result_dict['n_significant_contrasts_glm'] = sum(
-            1 for c in glm_summary['contrasts'] if c['significant']
-        )
-
-    return result_dict
 
 
 def main():
@@ -475,20 +398,6 @@ Examples:
       --method randomise \\
       --n-permutations 5000
 
-  # GLM analysis (faster, parametric)
-  python -m neurovrai.analysis.tbss.run_tbss_stats \\
-      --data-dir /study/analysis/tbss/FA \\
-      --design-dir /study/data/designs/tbss \\
-      --output-dir /study/analysis/tbss/FA/stats_glm \\
-      --method glm \\
-      --z-threshold 2.3
-
-  # Run both methods for comparison
-  python -m neurovrai.analysis.tbss.run_tbss_stats \\
-      --data-dir /study/analysis/tbss/FA \\
-      --design-dir /study/data/designs/tbss \\
-      --output-dir /study/analysis/tbss/FA/stats_both \\
-      --method both
         """
     )
 
@@ -516,9 +425,9 @@ Examples:
     parser.add_argument(
         '--method',
         type=str,
-        choices=['randomise', 'glm', 'both'],
+        choices=['randomise'],
         default='randomise',
-        help='Statistical method: randomise (nonparametric), glm (parametric), or both (default: randomise)'
+        help='Statistical method: randomise (the only one)'
     )
 
     parser.add_argument(
@@ -548,12 +457,9 @@ Examples:
         help='Minimum cluster size in voxels (default: 10)'
     )
 
-    parser.add_argument(
-        '--z-threshold',
-        type=float,
-        default=2.3,
-        help='Z-score threshold for GLM (default: 2.3 ≈ p<0.01)'
-    )
+    parser.add_argument('--name', help="the analysis's name in its id, dwi/tbss/<name> (default: the metric)")
+    parser.add_argument('--title', help="the analysis folder's title")
+    parser.add_argument('--description', help="the analysis folder's description")
 
     parser.add_argument(
         '--seed',
@@ -573,8 +479,10 @@ Examples:
         tfce=not args.no_tfce,
         cluster_threshold=args.cluster_threshold,
         min_cluster_size=args.min_cluster_size,
-        z_threshold=args.z_threshold,
-        seed=args.seed
+        seed=args.seed,
+        analysis_name=args.name,
+        title=args.title,
+        description=args.description,
     )
 
     exit(0 if result['success'] else 1)

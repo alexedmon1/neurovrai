@@ -1,11 +1,13 @@
 """Analysis folders to the results specification (Lumière) for neurovrai's randomise analyses.
 
-neurovrai reads its randomise runs with neurofaune's read-out, as decided on 2026-10-06
-(Lumière, docs/RESULTS_PRODUCERS.md §4.3): the design record
-(``neurofaune.analysis.stats.design_record``), ``read_randomise`` (one tests row per
-contrast and measure with its whole-mask effect, CI and MDE; one clusters row per cluster)
-and ``write_readout_results`` (tables, column dictionaries, analysis.json, provenance.json,
-figures). This module adds what is neurovrai's own:
+neurovrai reads its randomise runs with its own read-out (decided 2026-12-02, reversing the
+2026-10-06 decision to use neurofaune's; Lumière docs/RESULTS_PRODUCERS.md §4.3), a copy of
+neurofaune's kept in step with it: the design record (``stats.design_record``),
+``read_randomise`` (``stats.readout``: one tests row per contrast and measure with its
+whole-mask effect, CI and MDE; one clusters row per cluster) and ``write_readout_results``
+(``stats.readout_results``: tables, column dictionaries, analysis.json, provenance.json).
+The results package, Lumière, is optional (``neurovrai[results]``): without it the tables
+are written and the rest is skipped, with the reason in the log. This module adds:
 
 - :func:`load_design_record` -- the design's record (``design.json``) when it has one;
   otherwise :func:`describe_neuroaider_design` writes one for a design neuroaider built
@@ -86,16 +88,17 @@ def package_entry() -> dict[str, Any]:
 
 # ------------------------------------------------------------------------------- atlas ---
 def fsl_atlas(atlas_id: str = "jhu-labels", resolution: float = 1.0, *, drop: Sequence[str] = ()):
-    """An FSL atlas as neurofaune's ``Atlas``: parcellation, names, hemispheres.
+    """An FSL atlas as an ``Atlas`` (``stats.readout``): parcellation, names, hemispheres.
 
     Names and label values come from FSL's atlas registry (fslpy), so a value means what
     FSL says it means. A probabilistic atlas is read through its summary image (FSL's
     max-probability, thresholded at 25%). Labels named in ``drop`` are set to 0.
-    Hemisphere is read from a trailing " L" / " R" (JHU's convention) or a leading
-    "Left " / "Right " (Harvard-Oxford subcortical).
+    Hemisphere ("L" / "R", as ``stats.readout`` reads it) is read from a trailing " L" / " R"
+    (JHU's convention) or a leading "Left " / "Right " (Harvard-Oxford subcortical).
     """
     from fsl.data import atlases
-    from neurofaune.analysis.stats.readout import Atlas
+
+    from neurovrai.analysis.stats.readout import Atlas
 
     atlases.rescanAtlases()
     desc = atlases.getAtlasDescription(atlas_id)
@@ -117,16 +120,15 @@ def fsl_atlas(atlas_id: str = "jhu-labels", resolution: float = 1.0, *, drop: Se
             continue
         names[int(label.value)] = label.name
         m = re.search(r"\s([LR])$", label.name) or re.match(r"(Left|Right)\s", label.name)
-        if m:
-            hemi[int(label.value)] = {"L": "left", "R": "right", "Left": "left",
-                                      "Right": "right"}[m.group(1)]
+        if m:                       # "L" / "R": what the read-out's crosses_midline looks for
+            hemi[int(label.value)] = m.group(1)[0]
     return Atlas(data, names, hemi)
 
 
 def combine_atlases(first, *others, offset: int = 100):
     """One parcellation from several on the same grid: the first's labels win where both
     label a voxel; each later atlas's labels are shifted by ``offset`` (then 2 x offset, ...)."""
-    from neurofaune.analysis.stats.readout import Atlas
+    from neurovrai.analysis.stats.readout import Atlas
 
     data = first.parcellation.copy()
     names, hemi = dict(first.names), dict(first.hemispheres)
@@ -173,7 +175,8 @@ def describe_neuroaider_design(
     summary: str | None = None,
     notes: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """A design record (``neurofaune.design/1``) for a design neuroaider wrote.
+    """A design record (schema ``neurofaune.design/1``, ``stats.design_record``) for a design
+    neuroaider wrote.
 
     ``levels`` says what each factor level is, e.g. ``{"mriglu": {"1": "Controlled",
     "2": "Uncontrolled"}}``: that is study knowledge, never guessed. The participants
@@ -182,7 +185,7 @@ def describe_neuroaider_design(
     Contrasts are read from ``design.con``: +1/-1 on two levels of one factor is a
     two-group test, +/-1 on one covariate a regression; anything else raises.
     """
-    from neurofaune.analysis.stats.design_record import describe_design, read_vest
+    from neurovrai.analysis.stats.design_record import describe_design, read_vest
 
     design_dir = Path(design_dir)
     summ = json.loads((design_dir / "design_summary.json").read_text())
@@ -277,7 +280,7 @@ def load_design_record(
     A design without one gets one from :func:`describe_neuroaider_design` (which needs
     ``levels``), written beside it.
     """
-    from neurofaune.analysis.stats.design_record import (
+    from neurovrai.analysis.stats.design_record import (
         check_design_record,
         read_design_record,
         write_design_record,
@@ -332,6 +335,37 @@ def read_randomise_log(run_dir: Path) -> dict[str, Any]:
     return opts
 
 
+def write_cohend_maps(run_dir: Path, prefix: str, design_mat: Path, design_con: Path) -> list[Path]:
+    """Each contrast's voxelwise Cohen's d beside its t map, as ``<prefix>_cohend<N>``, where
+    ``write_readout_results`` lists it as the test's effect map (for Lumière's standard effect
+    figure): d = t * sqrt(c'(X'X)^-1 c) from the design (``stats.effect_size``). Not meaningful
+    on a variance-smoothed pseudo-t. A rank-deficient design has no unique d: none is written,
+    and the log says so."""
+    from neurovrai.analysis.stats.effect_size import (
+        EffectSizeError,
+        contrast_variance_factors,
+        read_fsl_vest,
+    )
+    from neurovrai.analysis.stats.readout import _map
+
+    try:
+        factors = contrast_variance_factors(read_fsl_vest(design_mat), read_fsl_vest(design_con))
+    except EffectSizeError as exc:
+        logger.warning("no Cohen's d maps in %s: %s", run_dir, exc)
+        return []
+    out = []
+    for c, factor in enumerate(factors, start=1):
+        t = _map(Path(run_dir), prefix, "tstat", c)
+        if t is None:
+            continue
+        img = nib.load(str(t))
+        d = np.asarray(img.dataobj, dtype=np.float64) * np.sqrt(float(factor))
+        dst = t.with_name(t.name.replace("_tstat", "_cohend"))
+        nib.save(nib.Nifti1Image(d.astype(np.float32), img.affine, img.header), str(dst))
+        out.append(dst)
+    return out
+
+
 def write_randomise_analysis(
     output_dir: Path,
     runs: Mapping[str, RandomiseRun],
@@ -365,8 +399,8 @@ def write_randomise_analysis(
     in a caveat. Run folders must be inside ``output_dir`` (the maps are listed by
     relative path).
     """
-    from neurofaune.analysis.stats.readout import read_randomise
-    from neurofaune.analysis.stats.readout_results import now, write_readout_results
+    from neurovrai.analysis.stats.readout import read_randomise
+    from neurovrai.analysis.stats.readout_results import now, write_readout_results
 
     started = now()
     output_dir = Path(output_dir)
@@ -385,7 +419,12 @@ def write_randomise_analysis(
         inference += f" with {first['variance_smoothing_mm']:g} mm variance smoothing (pseudo-t)"
         caveats.append(f"randomise smoothed the variance (-v {first['variance_smoothing_mm']:g}, sigma "
                        "in mm), so the voxel statistics are pseudo-t; the whole-mask effect sizes and "
-                       "CIs in tests.csv are from an unsmoothed fit of each subject's mask mean.")
+                       "CIs in tests.csv are from an unsmoothed fit of each subject's mask mean, and no "
+                       "voxelwise effect maps are listed.")
+    else:
+        for r in runs.values():
+            write_cohend_maps(r.run_dir, r.prefix, Path(design_dir) / "design.mat",
+                              Path(design_dir) / "design.con")
     no_uncorr = [m for m in logs if not logs[m]["uncorrected_p"]]
     if no_uncorr:
         caveats.append(f"{', '.join(no_uncorr)} were run without --uncorrp: no uncorrected p maps, so "
@@ -423,6 +462,47 @@ def write_randomise_analysis(
         strict=strict)
 
 
+def write_after_run(
+    output_dir: Path,
+    measure: str,
+    run: RandomiseRun,
+    *,
+    design_dir: Path,
+    mask: Path | None,
+    atlas=None,
+    logger: logging.Logger | None = None,
+    **folder,
+):
+    """The end of a runner (TBSS, VBM): its run as an analysis folder, or why not, in the log.
+
+    Written when the design has its record (``design.json``: what each row, column and
+    contrast is), which a runner cannot make up; otherwise the log says how to write the
+    folder later. ``atlas`` may be a callable (FSL's atlases load only where FSL is). A run
+    that cannot be described is logged, not raised: randomise has already finished.
+    ``folder`` is passed on to :func:`write_randomise_analysis`.
+    """
+    log = logger or logging.getLogger(__name__)
+    if mask is None:
+        log.warning("No analysis folder: no mask to read the run over")
+        return None
+    if not (Path(design_dir) / "design.json").exists():
+        log.warning(
+            "No analysis folder: the design has no design.json (its record: what each row, column "
+            "and contrast is). Write it (stats.design_record.write_design, or "
+            "analysis.results.load_design_record with the factor levels), then the folder with "
+            "analysis.results.write_randomise_analysis.")
+        return None
+    try:
+        record = load_design_record(design_dir)
+        folder.setdefault("description", record.get("summary") or folder.get("title"))
+        return write_randomise_analysis(
+            output_dir, {measure: run}, design_dir=design_dir, design_record=record, mask=mask,
+            atlas=atlas() if callable(atlas) else atlas, **{"strict": False, **folder})
+    except Exception as e:  # noqa: BLE001 - logged; the run itself has finished
+        log.error(f"No analysis folder: {e}", exc_info=True)
+        return None
+
+
 # ------------------------------------------------------------------------------- TBSS ---
 TBSS_METRICS = ("FA", "MD", "AD", "RD", "MK", "AK", "RK", "KFA", "FICVF", "ODI", "FISO")
 
@@ -450,7 +530,7 @@ def tbss_results(
     Background: FMRIB58_FA 1 mm, the TBSS registration target, in FSL's MNI152; regions
     from the JHU white-matter labels.
     """
-    from lumiere.spec import analysis_id
+    from neurovrai.analysis.stats.readout_results import analysis_id
 
     study_root = Path(study_root)
     tbss = study_root / "analysis" / "tbss"
@@ -505,8 +585,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                           description=a.description, run_name=a.run_name, metrics=a.metrics,
                           levels=_levels(a.level) or None,
                           covariate_meanings=dict(c.split("=", 1) for c in a.covariate) or None)
-    print("conforms" if report is not None and report.ok else "does not conform (see the log)")
-    return 0 if report is not None and report.ok else 1
+    if report is None:
+        print("tables written; no analysis.json: Lumière is not installed (see the log)")
+        return 0
+    print("conforms" if report.ok else "does not conform (see the log)")
+    return 0 if report.ok else 1
 
 
 if __name__ == "__main__":
