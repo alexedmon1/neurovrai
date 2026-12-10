@@ -216,10 +216,33 @@ class _Eddy(fsl.Eddy):
         self._cmd = eddy_command(bool(self.inputs.use_cuda))
 
 
+# eddy refuses data it judges "not shelled" (EDDY::ECScanManager::GetShellIndicies). Its check
+# rejects cleanly shelled protocols with a small low shell (the GE NODDI sequence: b=300 x8,
+# 700 x32, 2000 x64), so neurovrai decides from the b-values and passes --data_is_shelled.
+MAX_EDDY_SHELLS = 8
+
+
+def bvals_are_shelled(bvals, tolerance: float = 50.0, max_shells: int = MAX_EDDY_SHELLS) -> bool:
+    """True when the diffusion-weighted b-values fall on a few distinct shells.
+
+    b-values at or below ``tolerance`` count as b=0. The rest are sorted and split wherever two
+    neighbours differ by more than ``tolerance``; the data are shelled when that gives at most
+    ``max_shells`` groups, each no wider than ``2 * tolerance`` (q-space grids and continuous
+    b-value designs give many groups or wide ones, and are not).
+    """
+    b = np.sort(np.asarray(bvals, dtype=float).ravel())
+    dw = b[b > tolerance]
+    if dw.size == 0:
+        return False
+    groups = np.split(dw, np.flatnonzero(np.diff(dw) > tolerance) + 1)
+    return len(groups) <= max_shells and all(g[-1] - g[0] <= 2 * tolerance for g in groups)
+
+
 def create_eddy_node(
     config: Dict[str, Any],
     name: str = 'eddy',
-    use_topup: bool = True
+    use_topup: bool = True,
+    bval_file: Optional[Path] = None
 ) -> Node:
     """
     Create eddy current and motion correction node.
@@ -234,6 +257,9 @@ def create_eddy_node(
         Node name
     use_topup : bool
         Use TOPUP outputs for correction (default: True)
+    bval_file : Path, optional
+        b-values of the input; with ``diffusion.eddy.data_is_shelled: auto`` (the default) they
+        decide whether eddy is told the data are shelled (``bvals_are_shelled``)
 
     Returns
     -------
@@ -274,6 +300,14 @@ def create_eddy_node(
         eddy.inputs.cnr_maps = True
     if eddy_config.get('residuals'):
         eddy.inputs.residuals = True
+
+    # --data_is_shelled: true, false, or auto (from the b-values; see bvals_are_shelled)
+    shelled = eddy_config.get('data_is_shelled', 'auto')
+    if shelled == 'auto':
+        shelled = bval_file is not None and bvals_are_shelled(np.loadtxt(bval_file, ndmin=1))
+        logging.getLogger(__name__).info(f"  eddy --data_is_shelled: {'yes' if shelled else 'no'} (auto, from the b-values)")
+    if shelled is True:
+        eddy.inputs.is_shelled = True
 
     # Use CUDA if available (the executable is resolved by _Eddy, below)
     eddy.inputs.use_cuda = eddy_config.get('use_cuda', True)
@@ -1264,7 +1298,7 @@ def create_dwi_preprocessing_workflow(
     )
 
     # 2. Eddy correction (uses mask from above)
-    eddy = create_eddy_node(config)
+    eddy = create_eddy_node(config, bval_file=bval_file)
 
     # Set TOPUP outputs if provided
     if topup_fieldcoef and topup_movpar:
