@@ -104,7 +104,8 @@ def fit_noddi_amico(
     output_dir: Path,
     parallel_diffusivity: float = 1.7e-3,  # mm²/s
     isotropic_diffusivity: float = 3.0e-3,  # mm²/s
-    n_threads: Optional[int] = None
+    n_threads: Optional[int] = None,
+    compute_nrmse: bool = False
 ) -> Dict[str, Path]:
     """
     Fit NODDI (Neurite Orientation Dispersion and Density) model using AMICO.
@@ -138,6 +139,8 @@ def fit_noddi_amico(
         parallel_diffusivity: Intra-axonal diffusivity (default: 1.7e-3 mm²/s)
         isotropic_diffusivity: CSF diffusivity (default: 3.0e-3 mm²/s)
         n_threads: Number of CPU threads (default: all available)
+        compute_nrmse: Also write AMICO's normalised fit error (fit_NRMSE) as
+            noddi/fit_nrmse.nii.gz (default: False; the fit itself is unchanged)
 
     Returns:
         Dictionary with paths to output metric files:
@@ -196,6 +199,8 @@ def fit_noddi_amico(
         dPar=parallel_diffusivity,
         dIso=isotropic_diffusivity
     )
+    if compute_nrmse:
+        ae.set_config('doComputeNRMSE', True)
 
     # Generate response functions (dictionary)
     logger.info("Generating response function dictionary...")
@@ -228,6 +233,8 @@ def fit_noddi_amico(
         'fit_FWF.nii.gz': 'fiso.nii.gz',    # Free Water Fraction (isotropic volume fraction)
         'fit_dir.nii.gz': 'dir.nii.gz'      # Fiber direction
     }
+    if compute_nrmse:
+        metric_map['fit_NRMSE.nii.gz'] = 'fit_nrmse.nii.gz'
 
     import shutil
     for amico_name, final_name in metric_map.items():

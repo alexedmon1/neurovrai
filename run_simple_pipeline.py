@@ -50,7 +50,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def convert_dicom_to_nifti(subject, dicom_dir, output_dir):
+def convert_dicom_to_nifti(subject, dicom_dir, output_dir, config=None):
     """Convert DICOM files to NIfTI format."""
     logger.info("="*70)
     logger.info("STEP 1: Converting DICOM to NIfTI")
@@ -60,7 +60,8 @@ def convert_dicom_to_nifti(subject, dicom_dir, output_dir):
         convert_subject_dicoms(
             subject=subject,
             dicom_dir=dicom_dir,
-            output_dir=output_dir / 'bids'
+            output_dir=output_dir / 'bids',
+            config=config
         )
         logger.info("✓ DICOM conversion complete\n")
         return output_dir / 'bids' / subject
@@ -115,22 +116,14 @@ def preprocess_dwi(subject, config, nifti_dir, derivatives_dir, work_dir):
         logger.info("⊘ No DWI data found - skipping\n")
         return None
 
-    # Get all DTI files, then filter out scanner-processed maps
-    all_dwi_files = list(dwi_dir.glob('*DTI*.nii.gz'))
-
-    # Filter out scanner-processed maps (ADC, dWIP, facWIP, isoWIP)
-    # These are identified by patterns in the filename
-    scanner_processed_patterns = ['__ADC', 'dWIP_DTI', 'facWIP_DTI', 'isoWIP_DTI']
-
-    dwi_files = []
-    for f in all_dwi_files:
-        is_scanner_processed = any(pattern in f.name for pattern in scanner_processed_patterns)
-        if not is_scanner_processed:
-            dwi_files.append(f)
-        else:
-            logger.info(f"  Skipping scanner-processed map: {f.name}")
-
-    dwi_files = sorted(dwi_files)
+    # DWI series = NIfTIs with a .bval (scanner-made maps excluded), whatever the scanner named
+    # them; reverse-PE b0s = SE-EPI series. A full acquisition in each PE direction (e.g. GE AP
+    # and PA) is split: diffusion.main_pe_direction (default: most volumes, AP on a tie) is
+    # processed and the other direction's b=0 volumes go to TOPUP
+    from neurovrai.preprocess.utils.dwi_inputs import discover_dwi_inputs
+    main_pe = config.get('diffusion', {}).get('main_pe_direction')
+    dwi_files, rev_phase_files, discovery = discover_dwi_inputs(
+        dwi_dir, main_pe=main_pe, fmap_dir=nifti_dir / 'fmap')
 
     if not dwi_files:
         logger.info("⊘ No raw DWI files found (only scanner-processed maps) - skipping\n")
@@ -140,11 +133,11 @@ def preprocess_dwi(subject, config, nifti_dir, derivatives_dir, work_dir):
     bval_files = [f.with_suffix('').with_suffix('.bval') for f in dwi_files]
     bvec_files = [f.with_suffix('').with_suffix('.bvec') for f in dwi_files]
 
-    # Find reverse phase encoding files for TOPUP
-    rev_phase_files = list(dwi_dir.glob('*SE_EPI*.nii.gz'))
-
-    logger.info(f"Found {len(dwi_files)} DWI files")
-    logger.info(f"Found {len(rev_phase_files)} reverse phase files")
+    logger.info(f"Found {len(dwi_files)} DWI files: {[f.name for f in dwi_files]}")
+    logger.info(f"Found {len(rev_phase_files)} reverse phase files: {[f.name for f in rev_phase_files]}")
+    if discovery.get('split_by_direction'):
+        logger.info(f"  Series run in two directions; processing {discovery['main_pe_direction']} "
+                    f"({discovery['main_from']}), the other is TOPUP's reverse-PE input")
 
     try:
         results = run_dwi_multishell_topup_preprocessing(
@@ -486,7 +479,7 @@ def main():
 
     # Step 1: DICOM Conversion (if needed)
     if args.dicom_dir:
-        nifti_dir = convert_dicom_to_nifti(args.subject, args.dicom_dir, study_root)
+        nifti_dir = convert_dicom_to_nifti(args.subject, args.dicom_dir, study_root, config)
         if not nifti_dir:
             logger.error("Pipeline failed at DICOM conversion")
             sys.exit(1)

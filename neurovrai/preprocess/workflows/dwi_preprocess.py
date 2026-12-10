@@ -202,6 +202,20 @@ def create_applytopup_node(
     return applytopup
 
 
+class _Eddy(fsl.Eddy):
+    """nipype's Eddy, calling the eddy executable this FSL installs.
+
+    nipype runs 'eddy_cuda' (use_cuda) or 'eddy_openmp'; FSL 6.0.7 installs neither name
+    (eddy_cuda11.0, eddy_cpu and a dispatching 'eddy'), so the GPU run failed with
+    'command not found'. The choice is made in the method nipype calls whenever use_cuda is
+    set, so it also holds after the node is pickled for MultiProc.
+    """
+
+    def _use_cuda(self):
+        from neurovrai.preprocess.utils.dwi_inputs import eddy_command
+        self._cmd = eddy_command(bool(self.inputs.use_cuda))
+
+
 def create_eddy_node(
     config: Dict[str, Any],
     name: str = 'eddy',
@@ -238,7 +252,7 @@ def create_eddy_node(
     eddy_config = get_node_config('eddy', config)
 
     eddy = Node(
-        fsl.Eddy(),
+        _Eddy(),
         name=name
     )
 
@@ -254,7 +268,14 @@ def create_eddy_node(
     eddy.inputs.repol = eddy_config.get('repol', True)
     eddy.inputs.output_type = 'NIFTI_GZ'
 
-    # Use CUDA if available
+    # Optional quality outputs: shell-wise CNR maps (what eddy_quad summarises) and the
+    # per-volume residuals of eddy's Gaussian-process prediction
+    if eddy_config.get('cnr_maps'):
+        eddy.inputs.cnr_maps = True
+    if eddy_config.get('residuals'):
+        eddy.inputs.residuals = True
+
+    # Use CUDA if available (the executable is resolved by _Eddy, below)
     eddy.inputs.use_cuda = eddy_config.get('use_cuda', True)
 
     return eddy
@@ -536,6 +557,26 @@ def run_dwi_multishell_topup_preprocessing(
     logger.info(f"Working directory: {work_dir}")
     logger.info("")
 
+    # Raw inputs, kept for their JSON sidecars (PE direction, readout time)
+    from neurovrai.preprocess.utils.dwi_inputs import (
+        acquisition_from_sidecars, b0_indices, bval_for, exclude_bvalue_volumes, require_fsl,
+    )
+    # FSL first: without it every step after denoising fails, an hour in
+    require_fsl()
+    raw_dwi_files = [Path(f) for f in dwi_files]
+    input_record = {'dwi_files': [str(f) for f in raw_dwi_files],
+                    'rev_phase_files': [str(f) for f in (rev_phase_files or [])]}
+
+    # Step -1: shells left out of the protocol (diffusion.exclude_bvalues), dropped from each
+    # series before anything else sees it, so the run is as if they had not been acquired
+    exclude_bvalues = config.get('diffusion', {}).get('exclude_bvalues') or []
+    if exclude_bvalues:
+        logger.info(f"Step -1: Excluding shells b={exclude_bvalues} from every series")
+        dwi_files, bval_files, bvec_files, excl_record = exclude_bvalue_volumes(
+            dwi_files, bval_files, bvec_files, exclude_bvalues, work_dir / 'exclude_shells'
+        )
+        input_record['exclude_bvalues'] = excl_record
+
     # Step 0: MP-PCA denoising + Gibbs removal, each raw series on its own, before merging
     # (one noise level per decomposition; series differ in scaling), TOPUP and eddy
     logger.info("Step 0: Denoising (MP-PCA) and Gibbs-ringing removal, per series")
@@ -553,17 +594,25 @@ def run_dwi_multishell_topup_preprocessing(
     )
     logger.info(f"  Merged DWI: {merged_dwi}")
 
-    # Step 2: Extract b0 from merged DWI (always needed for brain mask)
-    logger.info("Step 2: Extracting b0 from merged DWI")
-    b0_dwi = work_dir / 'b0_dwi.nii.gz'
-    extract_b0_dwi = fsl.ExtractROI(
-        in_file=str(merged_dwi),
-        t_min=0,
-        t_size=1,
-        roi_file=str(b0_dwi)
-    )
-    extract_b0_dwi.run()
-    logger.info(f"  b0 extracted: {b0_dwi}")
+    # Step 2: Extract the b0 volume(s) TOPUP will see from the merged DWI: the first
+    # diffusion.topup.n_b0 (default 1) volumes with b=0, chosen from the b-values
+    topup_settings = config.get('diffusion', {}).get('topup', {}) or {}
+    n_b0 = int(topup_settings.get('n_b0', 1) or 1)
+    logger.info(f"Step 2: Extracting {n_b0} b0 volume(s) from merged DWI")
+    import nibabel as _nib
+
+    def _extract_volumes(src: Path, indices: List[int], dest: Path) -> Path:
+        img = _nib.load(str(src))
+        data = np.asanyarray(img.dataobj)
+        sub = data[..., indices] if data.ndim == 4 else data[..., None]
+        _nib.save(_nib.Nifti1Image(sub, img.affine, img.header), str(dest))
+        return dest
+
+    merged_bvals = np.loadtxt(merged_bval, ndmin=1).ravel()
+    dwi_b0_idx = b0_indices(merged_bvals, merged_bvals.size, n_b0)
+    b0_dwi = _extract_volumes(merged_dwi, dwi_b0_idx, work_dir / 'b0_dwi.nii.gz')
+    input_record['topup_dwi_b0_indices'] = dwi_b0_idx
+    logger.info(f"  b0 volume(s) {dwi_b0_idx} extracted: {b0_dwi}")
 
     # Initialize TOPUP outputs
     topup_fieldcoef = None
@@ -583,16 +632,25 @@ def run_dwi_multishell_topup_preprocessing(
         merge_rev.run()
         logger.info(f"  Merged reverse PE: {merged_rev}")
 
-        # Step 4: Extract b0 from merged reverse PE
-        logger.info("Step 4: Extracting b0 from merged reverse PE")
-        b0_rev = work_dir / 'b0_rev.nii.gz'
-        extract_b0_rev = fsl.ExtractROI(
-            in_file=str(merged_rev),
-            t_min=0,
-            t_size=1,
-            roi_file=str(b0_rev)
-        )
-        extract_b0_rev.run()
+        # Step 4: Extract b0 volume(s) from merged reverse PE. A reverse-PE input that is a
+        # full DWI series (it has a .bval) gives its b=0 volumes; an SE-EPI b0 series has none,
+        # and its first volumes are b=0.
+        logger.info(f"Step 4: Extracting {n_b0} b0 volume(s) from merged reverse PE")
+        rev_bval_files = [bval_for(Path(f)) for f in rev_phase_files]
+        rev_nvols = _nib.load(str(merged_rev)).shape
+        rev_nvols = rev_nvols[3] if len(rev_nvols) == 4 else 1
+        rev_bvals = None
+        if all(b is not None for b in rev_bval_files):
+            rev_bvals = np.concatenate([np.loadtxt(b, ndmin=1).ravel() for b in rev_bval_files])
+            if rev_bvals.size != rev_nvols:
+                logger.warning(f"  Reverse-PE b-values ({rev_bvals.size}) do not match its "
+                               f"{rev_nvols} volumes; taking its first volume(s) as b=0")
+                rev_bvals = None
+        rev_b0_idx = b0_indices(rev_bvals, rev_nvols, n_b0)
+        b0_rev = _extract_volumes(merged_rev, rev_b0_idx, work_dir / 'b0_rev.nii.gz')
+        input_record['topup_rev_b0_indices'] = rev_b0_idx
+        logger.info(f"  Reverse-PE b0 volume(s) {rev_b0_idx} "
+                    f"({'from its b-values' if rev_bvals is not None else 'first volumes'})")
 
         # Step 5: Merge b0 volumes for TOPUP (DWI b0 first, then reverse PE b0)
         logger.info("Step 5: Merging b0 volumes for TOPUP")
@@ -615,20 +673,35 @@ def run_dwi_multishell_topup_preprocessing(
         if not encoding_file or not Path(encoding_file).exists():
             logger.info("  Auto-generating TOPUP acquisition parameters...")
 
-        # Get phase encoding direction and readout time from config
-        pe_direction = topup_config.get('pe_direction', 'AP')  # Default: AP
-        readout_time = topup_config.get('readout_time', 0.05)  # Default: 0.05s
+        # Phase encoding direction and readout time: the JSON sidecars of the raw inputs
+        # where they say (diffusion.topup.use_sidecars, default true), else the config
+        acq = acquisition_from_sidecars(
+            raw_dwi_files[0],
+            Path(rev_phase_files[0]),
+            config_pe=topup_config.get('pe_direction'),
+            config_readout=topup_config.get('readout_time'),
+            use_sidecars=topup_settings.get('use_sidecars', True),
+        )
+        pe_direction = acq['pe_direction']
+        readout_time = acq['readout_time']
+        input_record['acquisition'] = acq
 
         # Create param files directory
         param_dir = work_dir / 'topup_params'
         param_dir.mkdir(parents=True, exist_ok=True)
 
-        # Generate acqparams.txt and index.txt
-        acqparams_file, index_file = create_topup_files_for_multishell(
+        # acqparams.txt: one row per volume TOPUP sees (n_b0 DWI rows, then n_b0 reverse
+        # rows); eddy maps every DWI volume to row 1 through index.txt
+        from neurovrai.preprocess.utils.topup_helper import create_acqparams_file, create_index_file
+        acqparams_file = create_acqparams_file(
+            pe_directions=[pe_direction] * len(dwi_b0_idx) + [acq['rev_pe_direction']] * len(rev_b0_idx),
+            readout_times=[readout_time] * len(dwi_b0_idx) + [acq['rev_readout_time']] * len(rev_b0_idx),
+            output_file=param_dir / 'acqparams.txt'
+        )
+        index_file = create_index_file(
             dwi_files=dwi_files,
-            pe_direction=pe_direction,
-            readout_time=readout_time,
-            output_dir=param_dir
+            acqparams_indices=[1] * len(dwi_files),
+            output_file=param_dir / 'index.txt'
         )
 
         encoding_file = acqparams_file
@@ -707,6 +780,12 @@ def run_dwi_multishell_topup_preprocessing(
         acqparams_file, index_file = ensure_eddy_acqparams(config, merged_dwi, work_dir)
         logger.info(f"  Generated: {acqparams_file}")
         logger.info(f"  Generated: {index_file}")
+
+    # Record what went into TOPUP and eddy: inputs, shells left out, b0 volumes, PE and
+    # readout time with where each came from
+    import json as _json
+    input_record['use_topup'] = bool(use_topup)
+    (derivatives_dir / 'dwi_inputs.json').write_text(_json.dumps(input_record, indent=2, default=str))
 
     # Step N: Run eddy correction
     step_num = 7 if use_topup else 3
@@ -1662,8 +1741,9 @@ def run_dwi_singleshell_preprocessing(
     use_cuda = eddy_config.get('use_cuda', True)
 
     eddy_output = work_dir / 'dwi_eddy'
+    from neurovrai.preprocess.utils.dwi_inputs import eddy_command
     eddy_cmd = [
-        'eddy_cuda' if use_cuda else 'eddy',
+        eddy_command(use_cuda),
         f'--imain={dwi_file}',
         f'--mask={b0_mask_file}',
         f'--acqp={acqparams_file}',

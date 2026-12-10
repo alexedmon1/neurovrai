@@ -117,7 +117,8 @@ def build_bids_filename(
     task: Optional[str] = None,
     echo: Optional[int] = None,
     run: Optional[int] = None,
-    extension: str = '.nii.gz'
+    extension: str = '.nii.gz',
+    direction: Optional[str] = None
 ) -> str:
     """
     Build BIDS-compliant filename.
@@ -140,6 +141,8 @@ def build_bids_filename(
         Run number
     extension : str
         File extension (default: .nii.gz)
+    direction : str, optional
+        Phase-encoding direction label for the ``dir-`` entity (e.g. 'AP', 'PA')
 
     Returns
     -------
@@ -170,6 +173,10 @@ def build_bids_filename(
         if not task.startswith('task-'):
             task = f'task-{task}'
         parts.append(task)
+
+    # Add phase-encoding direction if provided (BIDS: after task/acq, before run)
+    if direction:
+        parts.append(f'dir-{direction}')
 
     # Add run if provided
     if run:

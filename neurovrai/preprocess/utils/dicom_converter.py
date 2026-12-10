@@ -21,6 +21,8 @@ import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import json
+import re
+import tempfile
 
 import pydicom
 
@@ -65,21 +67,48 @@ class ModalityDetector:
         ]
     }
 
+    # The study config's sequence_mappings keys -> the folder each modality is written to
+    CONFIG_KEYS = {'t1w': 'anat', 't2w': 'anat', 'flair': 'anat', 'anat': 'anat', 'dwi': 'dwi',
+                   'rest': 'func', 'task': 'func', 'func': 'func', 'asl': 'asl', 'fmap': 'fmap'}
+
+    # Series any vendor names as diffusion, when neither the config nor the built-in names
+    # (IRC805's Philips protocol above) know them; scanner-derived maps are left out
+    DWI_KEYWORDS = re.compile(r'(^|[^A-Z])(DTI|DWI|NODDI|DMRI|HARDI|DIFFUSION|DKI|MULTI.?SHELL)([^A-Z]|$)')
+    DWI_DERIVED = re.compile(r'(ADC|TRACE|EXP|FA$|COLFA|COLOR|ISOTROPIC|DWIP|FACWIP|ISOWIP|TENSOR_B0)')
+
     @classmethod
-    def detect_modality(cls, series_description: str) -> Optional[str]:
+    def detect_modality(cls, series_description: str,
+                        mappings: Optional[Dict[str, List[str]]] = None) -> Optional[str]:
         """
         Detect modality from DICOM SeriesDescription.
 
+        Tried in order: the study config's ``sequence_mappings`` (substring match, as in the
+        BIDS converter), the built-in series names, then -- for diffusion only -- common
+        vendor-neutral words (DTI, DWI, NODDI, ...), so a GE or Siemens diffusion series is
+        found without configuration. Other modalities from other scanners need
+        ``sequence_mappings``.
+
         Args:
             series_description: DICOM SeriesDescription field
+            mappings: the config's ``sequence_mappings`` (optional)
 
         Returns:
             Modality string ('anat', 'dwi', 'func', 'asl', 'fmap') or None
         """
+        for key, patterns in (mappings or {}).items():
+            modality = cls.CONFIG_KEYS.get(key)
+            if modality and any(p in series_description or p in series_description.replace(' ', '_')
+                                for p in patterns):
+                return modality
+
         for modality, patterns in cls.MODALITY_PATTERNS.items():
             for pattern in patterns:
                 if pattern in series_description:
                     return modality
+
+        upper = series_description.upper()
+        if cls.DWI_KEYWORDS.search(upper) and not cls.DWI_DERIVED.search(upper):
+            return 'dwi'
 
         logger.warning(f"Unknown sequence: {series_description}")
         return None
@@ -218,7 +247,8 @@ class DICOMConverter:
     - Organized output structure
     """
 
-    def __init__(self, dicom_dir: Path, output_dir: Path, subject: str):
+    def __init__(self, dicom_dir: Path, output_dir: Path, subject: str,
+                 config: Optional[Dict] = None):
         """
         Initialize DICOM converter.
 
@@ -230,6 +260,7 @@ class DICOMConverter:
         self.dicom_dir = Path(dicom_dir)
         self.output_dir = Path(output_dir)
         self.subject = subject
+        self.mappings = (config or {}).get('sequence_mappings') or {}
 
         # Find all sequence directories
         self.sequence_dirs = self._find_sequence_directories()
@@ -240,12 +271,22 @@ class DICOMConverter:
         logger.info(f"  Found {len(self.sequence_dirs)} sequences")
 
     def _find_sequence_directories(self) -> List[Path]:
-        """Find all sequence directories containing DICOM files."""
+        """Find all sequence directories containing DICOM files.
+
+        Two layouts: ``<dicom_dir>/<date>/<series>/`` (as exported for IRC805) and
+        ``<dicom_dir>/<series>/`` (series folders directly under the subject's folder).
+        """
         sequence_dirs = []
+
+        def _has_dicoms(d: Path) -> bool:
+            return any(d.glob('*.dcm')) or any(d.glob('*.DCM'))
 
         # Look for date directories
         for date_dir in self.dicom_dir.iterdir():
             if not date_dir.is_dir():
+                continue
+            if _has_dicoms(date_dir):
+                sequence_dirs.append(date_dir)
                 continue
 
             # Look for sequence directories
@@ -313,7 +354,7 @@ class DICOMConverter:
         series_desc = str(dcm.get('SeriesDescription', 'Unknown'))
 
         # Detect modality
-        modality = ModalityDetector.detect_modality(series_desc)
+        modality = ModalityDetector.detect_modality(series_desc, self.mappings)
         if not modality:
             logger.warning(f"Could not detect modality for: {series_desc}")
             return None, None, None
@@ -349,9 +390,10 @@ class DICOMConverter:
         Returns:
             Path to converted NIfTI file
         """
-        # Create temporary directory for dcm2niix output
-        temp_dir = seq_dir / 'temp_nifti'
-        temp_dir.mkdir(exist_ok=True)
+        # Temporary directory for dcm2niix output, beside the output and never inside the
+        # raw DICOM folder (which may be read-only and is the source of record)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        temp_dir = Path(tempfile.mkdtemp(prefix='dcm2niix_', dir=str(output_dir)))
 
         try:
             # Run dcm2niix
@@ -406,9 +448,11 @@ class DICOMConverter:
 
         except subprocess.CalledProcessError as e:
             logger.error(f"dcm2niix failed: {e.stderr}")
+            shutil.rmtree(temp_dir, ignore_errors=True)
             return None
         except Exception as e:
             logger.error(f"Error running dcm2niix: {e}")
+            shutil.rmtree(temp_dir, ignore_errors=True)
             return None
 
     def _create_json_sidecar(
@@ -452,7 +496,8 @@ class DICOMConverter:
 def convert_subject_dicoms(
     subject: str,
     dicom_dir: Path,
-    output_dir: Path
+    output_dir: Path,
+    config: Optional[Dict] = None
 ) -> Dict[str, List[Path]]:
     """
     Convert all DICOM sequences for a subject to NIfTI.
@@ -461,6 +506,8 @@ def convert_subject_dicoms(
         subject: Subject identifier
         dicom_dir: Path to subject's DICOM directory
         output_dir: Base output directory
+        config: Study config; its ``sequence_mappings`` name series the built-in patterns
+            do not know (see ModalityDetector.detect_modality)
 
     Returns:
         Dictionary mapping modality to list of NIfTI files
@@ -478,7 +525,7 @@ def convert_subject_dicoms(
     logger.info(f"CONVERTING DICOMS FOR {subject}")
     logger.info("="*70)
 
-    converter = DICOMConverter(dicom_dir, output_dir, subject)
+    converter = DICOMConverter(dicom_dir, output_dir, subject, config=config)
     results = converter.convert_all()
 
     logger.info("")

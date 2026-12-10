@@ -18,6 +18,9 @@ from neurovrai.preprocess.utils.bids import (
 )
 from neurovrai.preprocess.utils.file_finder import match_sequence
 
+# BIDS PhaseEncodingDirection -> dir- label (in the image's own axes, as dcm2niix writes it)
+_PE_LABELS = {'j-': 'AP', 'j': 'PA', 'i-': 'RL', 'i': 'LR', 'k-': 'SI', 'k': 'IS'}
+
 
 class BIDSConverter:
     """
@@ -68,14 +71,25 @@ class BIDSConverter:
             'fmap': ('fmap', 'fieldmap')
         }
 
-    def identify_modality(self, filename: str) -> Optional[Tuple[str, str, str]]:
+    def identify_modality(
+        self,
+        filename: str,
+        series_description: Optional[str] = None
+    ) -> Optional[Tuple[str, str, str]]:
         """
         Identify modality of a file based on sequence mappings.
+
+        The patterns are tried against the filename and, when given, the series description
+        from the dcm2niix sidecar. The filename alone is not enough where the protocol name
+        dcm2niix builds it from is shared by every series of a session (GE: the exam's
+        protocol name), so the series description is what tells them apart.
 
         Parameters
         ----------
         filename : str
             Filename to classify
+        series_description : str, optional
+            SeriesDescription (or ProtocolName) from the JSON sidecar
 
         Returns
         -------
@@ -92,8 +106,11 @@ class BIDSConverter:
             self.logger.warning("No sequence_mappings in config")
             return None
 
+        candidates = [filename]
+        if series_description:
+            candidates += [series_description, series_description.replace(' ', '_')]
         for modality, patterns in self.config['sequence_mappings'].items():
-            if match_sequence(filename, patterns):
+            if any(match_sequence(c, patterns) for c in candidates):
                 if modality in self.modality_bids_map:
                     bids_dir, bids_suffix = self.modality_bids_map[modality]
                     return modality, bids_dir, bids_suffix
@@ -108,7 +125,8 @@ class BIDSConverter:
         bids_suffix: str,
         run: Optional[int] = None,
         echo: Optional[int] = None,
-        task: Optional[str] = None
+        task: Optional[str] = None,
+        direction: Optional[str] = None
     ) -> Path:
         """
         Move and rename file to BIDS structure.
@@ -162,10 +180,26 @@ class BIDSConverter:
             task=task,
             echo=echo,
             run=run,
-            extension='.nii.gz'
+            extension='.nii.gz',
+            direction=direction
         )
 
         dest_file = modality_dir / bids_filename
+
+        # Two series that map to one name (a repeat, or two series the mapping cannot tell
+        # apart) used to overwrite each other silently; number them as runs instead
+        if dest_file.exists() and run is None:
+            n = 2
+            while True:
+                alt = modality_dir / build_bids_filename(
+                    subject=self.subject, modality=bids_dir, suffix=bids_suffix,
+                    session=self.session, task=task, echo=echo, run=n,
+                    extension='.nii.gz', direction=direction)
+                if not alt.exists():
+                    break
+                n += 1
+            self.logger.warning(f"{dest_file.name} exists; writing {source_file.name} as {alt.name}")
+            dest_file = alt
 
         # Move file
         if source_file != dest_file:
@@ -222,8 +256,20 @@ class BIDSConverter:
         organized_files = {}
 
         for nifti_file in nifti_files:
+            # The dcm2niix sidecar: series description (to classify by) and
+            # phase-encoding direction (the BIDS dir- entity of DWI and field maps)
+            sidecar = {}
+            sidecar_file = nifti_file.with_suffix('').with_suffix('.json')
+            if sidecar_file.exists():
+                try:
+                    sidecar = json.loads(sidecar_file.read_text())
+                except ValueError:
+                    sidecar = {}
+
             # Identify modality
-            modality_info = self.identify_modality(nifti_file.name)
+            modality_info = self.identify_modality(
+                nifti_file.name, sidecar.get('SeriesDescription') or sidecar.get('ProtocolName')
+            )
 
             if modality_info is None:
                 self.logger.warning(f"Could not identify modality: {nifti_file.name}")
@@ -269,7 +315,9 @@ class BIDSConverter:
                     bids_suffix=bids_suffix,
                     run=run,
                     echo=echo,
-                    task=task
+                    task=task,
+                    direction=(_PE_LABELS.get(sidecar.get('PhaseEncodingDirection'))
+                               if bids_dir in ('dwi', 'fmap') else None)
                 )
 
                 if bids_dir not in organized_files:
@@ -321,6 +369,9 @@ class BIDSConverter:
             ]
         }
 
+        # The rawdata folder exists only once a file has been organized into it; a run that
+        # recognised nothing used to crash here instead of saying so
+        self.rawdata_dir.mkdir(parents=True, exist_ok=True)
         with open(desc_file, 'w') as f:
             json.dump(description, f, indent=2)
 

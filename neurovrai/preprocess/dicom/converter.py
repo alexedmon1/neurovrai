@@ -118,8 +118,12 @@ class DCM2NIIXConverter:
         """
         cmd = [str(self.dcm2niix_path)]
 
-        # Compression level
-        cmd.extend(['-z', str(self.compression_level)])
+        # Gzip output; the level is its own flag (-1 fastest .. -9 smallest). dcm2niix's -z
+        # takes y/o/i/n/3 only, and '-z 6' made it stop at 'invalid option' with nothing written
+        cmd.extend(['-z', 'y'])
+        level = int(self.compression_level)
+        if 1 <= level <= 9:
+            cmd.append(f'-{level}')
 
         # Output format (always NIfTI)
         cmd.extend(['-f', filename_format])
@@ -243,6 +247,11 @@ class DCM2NIIXConverter:
                     f"dcm2niix failed with return code {result.returncode}\n"
                     f"stderr: {stderr}"
                 )
+
+            # dcm2niix exits 0 on some fatal errors (e.g. an invalid option) after printing
+            # 'Error:'; a run that wrote nothing is not a success
+            if any(line.strip().startswith('Error:') for line in stdout.splitlines()):
+                raise DCM2NIIXError(f"dcm2niix reported an error:\n{stdout[-2000:]}")
 
             # Find converted files
             nifti_files = sorted(output_dir.glob("*.nii*"))
